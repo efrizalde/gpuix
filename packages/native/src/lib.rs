@@ -15,6 +15,42 @@ mod accessibility;
 #[cfg(target_os = "macos")]
 mod app_menu;
 mod automation;
+mod automation_display;
+mod cache_island;
+mod idle_memory;
+mod stroke_draw;
+mod rich_doc;
+mod rich_editor;
+mod koko_icon;
+mod scroll_layout;
+mod clipboard;
+mod frame_clock;
+mod focus_reveal;
+mod paint_replay;
+mod subtree_translation;
+mod subtree_transform;
+mod hover_fade;
+mod file_drag;
+mod backdrop;
+mod edge_fade;
+mod diff_style;
+mod markdown_style;
+mod markdown_document;
+mod markdown_model;
+mod markdown_view;
+mod layout_observer;
+mod window_drag;
+mod window_chrome;
+mod ui_zoom;
+mod window_platform;
+mod key_intercept;
+mod close_guard;
+mod secure_input;
+mod code_wrap;
+mod syntax_document;
+mod spring;
+mod physical_spring;
+mod translate;
 mod color;
 mod custom_elements;
 mod diff;
@@ -27,6 +63,9 @@ mod renderer;
 pub mod retained_tree;
 pub mod style;
 mod syntax;
+// Windows and Linux system notifications (WP5); every other target reports "unsupported".
+#[cfg(not(target_family = "wasm"))]
+mod system_notifications;
 mod text;
 mod theme;
 // Desktop only. HTTP goes through reqwest_client, not crates.io reqwest.
@@ -134,3 +173,5 @@ mod tests {
         }
     }
 }
+
+mod large_alloc;

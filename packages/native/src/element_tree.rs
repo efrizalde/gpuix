@@ -64,6 +64,7 @@ pub struct EventPayload {
     /// Whether this is a key-repeat event (key held down).
     /// Populated for: keyDown.
     pub is_held: Option<bool>,
+    pub request_id: Option<u32>,
 
     /// Id of the GPUI key dispatch that produced this event. Every element
     /// `keyDown` and the trailing `windowKeyDown` of one keystroke share it, so
@@ -87,6 +88,11 @@ pub struct EventPayload {
     /// Touch phase for scroll: "started", "moved", "ended".
     /// Populated for: scroll (trackpad gestures).
     pub touch_phase: Option<String>,
+
+    /// Koko: how much a trackpad pinch magnified since its last event (0.1 is
+    /// 10 % larger, negative shrinks; GPUI's `PinchEvent::delta`), with the
+    /// pinch centre in `x`/`y` and its `touch_phase`. Populated for: pinch.
+    pub scale: Option<f64>,
 
     // ── Hover ────────────────────────────────────────────────────────
     /// true = mouse entered element, false = mouse left element.
@@ -139,6 +145,26 @@ pub struct EventPayload {
 
     // ── Modifiers ────────────────────────────────────────────────────
     pub modifiers: Option<EventModifiers>,
+
+    /// Koko (#215): the input's selection when the event was emitted, the
+    /// value `getInputSelection` would have returned then. Off macOS only:
+    /// there it saves the key handlers a waited UI-thread round trip.
+    /// Populated for an `<input>`/`<textarea>`'s change, keyDown, keyUp and click.
+    pub selection: Option<InputSelectionPayload>,
+}
+
+/// UTF-16 offsets, as `getInputSelection` reports them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    all(target_arch = "wasm32", target_os = "unknown"),
+    derive(serde::Serialize)
+)]
+#[cfg_attr(not(all(target_arch = "wasm32", target_os = "unknown")), napi(object))]
+pub struct InputSelectionPayload {
+    pub start: u32,
+    pub end: u32,
+    pub reversed: bool,
+    pub composing: bool,
 }
 
 impl Default for EventPayload {
@@ -155,11 +181,13 @@ impl Default for EventPayload {
             key: None,
             key_char: None,
             is_held: None,
+            request_id: None,
             keystroke_id: None,
             delta_x: None,
             delta_y: None,
             precise: None,
             touch_phase: None,
+            scale: None,
             hovered: None,
             value: None,
             old_line: None,
@@ -174,6 +202,7 @@ impl Default for EventPayload {
             motion_generation: None,
             paths: None,
             modifiers: None,
+            selection: None,
         }
     }
 }

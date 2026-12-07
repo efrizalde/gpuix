@@ -46,12 +46,16 @@ use crate::theme::Theme;
 /// only place in GPUIX that has one. `crate::app_menu` owns everything else.
 #[cfg(target_os = "macos")]
 fn with_window_menu_actions(root: gpui::Div) -> gpui::Div {
-    use crate::app_menu::{CloseWindow, MinimizeWindow, ZoomWindow};
+    use crate::app_menu::{ActualSize, CloseWindow, MinimizeWindow, ZoomIn, ZoomOut, ZoomWindow};
     use gpui::prelude::*;
+    let [zoom_in, zoom_out, actual_size] = crate::app_menu::zoom_items();
 
     root.on_action(|_: &MinimizeWindow, window, _cx| window.minimize_window())
         .on_action(|_: &ZoomWindow, window, _cx| window.zoom_window())
-        .on_action(|_: &CloseWindow, window, _cx| window.remove_window())
+        .on_action(|_: &CloseWindow, window, _cx| crate::close_guard::request(window))
+        .when(zoom_in, |root| root.on_action(|_: &ZoomIn, _window, _cx| crate::ui_zoom::menu_command("zoomIn")))
+        .when(zoom_out, |root| root.on_action(|_: &ZoomOut, _window, _cx| crate::ui_zoom::menu_command("zoomOut")))
+        .when(actual_size, |root| root.on_action(|_: &ActualSize, _window, _cx| crate::ui_zoom::menu_command("actualSize")))
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -243,6 +247,8 @@ fn selection_scroll_step(
 /// Queue a virtual-list scroll for the next render. `offset_in_item` may be
 /// negative: gpui then anchors the viewport top above the item, which is what
 /// keeps a row pixel-stable while unmeasured rows are spliced in above it.
+pub(crate) fn pending_scroll_ids() -> Vec<u64> { PENDING_VIRTUAL_LIST_SCROLLS.with(|cell| cell.borrow().keys().copied().collect()) }
+
 pub(crate) fn queue_virtual_list_scroll(id: u64, index: usize, offset_in_item: f32) {
     PENDING_VIRTUAL_LIST_SCROLLS.with(|cell| {
         cell.borrow_mut().insert(
@@ -253,6 +259,21 @@ pub(crate) fn queue_virtual_list_scroll(id: u64, index: usize, offset_in_item: f
             },
         );
     });
+}
+
+/// Publish the custom adapter's live list after its data/metrics reset. A queued
+/// restore must be applied here, before the returned list performs layout.
+pub(crate) fn sync_custom_list_state(id: u64, state: Option<gpui::ListState>) {
+    if let Some(state) = state {
+        if let Some(offset) = PENDING_VIRTUAL_LIST_SCROLLS.with(|cell| cell.borrow_mut().remove(&id)) {
+            state.scroll_to(offset);
+        }
+        VIRTUAL_LIST_STATES.with(|cell| cell.borrow_mut().insert(id, state));
+    } else {
+        // The view can also drop during thread-local application teardown.
+        let _ = VIRTUAL_LIST_STATES.try_with(|cell| cell.borrow_mut().remove(&id));
+        let _ = PENDING_VIRTUAL_LIST_SCROLLS.try_with(|cell| cell.borrow_mut().remove(&id));
+    }
 }
 
 fn parse_debug_frame_overlay_mode_str(
@@ -320,7 +341,11 @@ pub(crate) fn debug_frame_overlay_stats_js(
 
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
 fn recv_ui_response<T>(receiver: std::sync::mpsc::Receiver<T>, operation: &str) -> Result<T> {
-    match receiver.recv_timeout(Duration::from_secs(2)) {
+    let started = std::time::Instant::now();
+    let received = receiver.recv_timeout(Duration::from_secs(2));
+    BRIDGE_WAITED.fetch_add(1, Ordering::Relaxed);
+    BRIDGE_WAIT_NANOS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    match received {
         Ok(response) => Ok(response),
         Err(RecvTimeoutError::Timeout) => Err(Error::from_reason(format!(
             "Timed out after 2 seconds waiting for {operation}"
@@ -374,9 +399,152 @@ fn update_window_without_view<R>(
     })
 }
 
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
+static UI_BRIDGE: std::sync::Mutex<Option<mpsc::UnboundedSender<UiCommand>>> = std::sync::Mutex::new(None);
+
+// Koko: bridge counters for perf/bench (`getBridgeStats`): commands sent to
+// the UI thread, the sends that then waited for an answer, and that wait.
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
+static BRIDGE_SENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
+static BRIDGE_WAITED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
+static BRIDGE_WAIT_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+// Frame wakes delivered to JavaScript.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", target_os = "freebsd"))]
+static FRAME_WAKES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+// The platform client GPUI picked: "Wayland" or "X11" on Linux, "windows" on Windows.
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
+static UI_PLATFORM: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+// How the UI thread became per-monitor DPI aware (`enable_per_monitor_dpi`).
+#[cfg(target_os = "windows")]
+static DPI_MODE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+// The call that set it (`dpiSource`), whatever the result.
+#[cfg(target_os = "windows")]
+static DPI_SOURCE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+// Off macOS: the JS frame wake, fired once when the UI thread exits so the JS
+// frame loop sees `tick() === false` without waiting for its fallback timer.
+// Nothing else wakes it: off macOS tick() does no work, animations run on
+// `subscribeAnimationFrames`, and a per-frame wake cost 60–240 JS wakeups/s.
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
+static UI_EXIT_WAKE: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = std::sync::Mutex::new(None);
+// The open window's served-frame counters (drawn vs callbacks-only), read by
+// `getBridgeStats` without a UI-thread round trip.
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
+static WINDOW_FRAMES: std::sync::Mutex<Option<Arc<gpui::FrameCounters>>> = std::sync::Mutex::new(None);
+// False once the window closed: queued `()` hooks then fail at the call, as the
+// waited ones do, instead of only in the log.
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
+static WINDOW_OPEN: AtomicBool = AtomicBool::new(false);
+
+/// Koko: queue `job` on the GPUI UI thread without waiting, for hooks whose
+/// result is `()`. Commands run in order, so a later waiting call still sees
+/// its effect. A closed window fails here; a failure inside the job (the window
+/// closed after the send) is logged as an error.
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
+fn send_to_ui_thread(
+    job: impl FnOnce(gpui::WindowHandle<GpuixView>, &mut gpui::AsyncApp) -> anyhow::Result<()> + Send + 'static,
+) -> Result<()> {
+    if !WINDOW_OPEN.load(Ordering::Acquire) {
+        return Err(Error::from_reason("The GPUI window is closed"));
+    }
+    let sender = UI_BRIDGE
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or_else(|| Error::from_reason("GPUI application is not initialized"))?;
+    sender
+        .unbounded_send(UiCommand::Run(Box::new(move |window, cx| {
+            if let Err(error) = job(window, cx) {
+                log::error!("a queued window update failed: {error:#}");
+            }
+        })))
+        .map_err(|_| Error::from_reason("The GPUI UI thread is not running"))?;
+    BRIDGE_SENT.fetch_add(1, Ordering::Relaxed);
+    Ok(())
+}
+
+/// Koko: run `job` on the GPUI UI thread and wait for its result.
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
+fn run_on_ui_thread<R: Send + 'static>(
+    job: impl FnOnce(gpui::WindowHandle<GpuixView>, &mut gpui::AsyncApp) -> anyhow::Result<R> + Send + 'static,
+) -> Result<R> {
+    if std::thread::current().name() == Some("gpuix-ui") {
+        return Err(Error::from_reason("A window update was requested from the GPUI UI thread itself"));
+    }
+    let sender = UI_BRIDGE
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or_else(|| Error::from_reason("GPUI application is not initialized"))?;
+    let (response, receiver) = sync_channel(1);
+    sender
+        .unbounded_send(UiCommand::Run(Box::new(move |window, cx| {
+            response.send(job(window, cx).map_err(|error| error.to_string())).ok();
+        })))
+        .map_err(|_| Error::from_reason("The GPUI UI thread is not running"))?;
+    BRIDGE_SENT.fetch_add(1, Ordering::Relaxed);
+    recv_ui_response(receiver, "a window update")?.map_err(Error::from_reason)
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
+fn update_window<R: Send + 'static>(
+    update: impl FnOnce(&mut GpuixView, &mut gpui::Window, &mut gpui::Context<GpuixView>) -> R + Send + 'static,
+) -> Result<R> {
+    run_on_ui_thread(move |window, cx| window.update(cx, update))
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
+fn update_window_without_view<R: Send + 'static>(
+    update: impl FnOnce(&mut gpui::Window, &mut gpui::App) -> R + Send + 'static,
+) -> Result<R> {
+    run_on_ui_thread(move |window, cx| {
+        gpui::AnyWindowHandle::from(window).update(cx, move |_view, window, cx| update(window, cx))
+    })
+}
+
+/// `update_window` for a `()` hook: queued, not waited for (see `send_to_ui_thread`).
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
+fn update_window_detached(
+    update: impl FnOnce(&mut GpuixView, &mut gpui::Window, &mut gpui::Context<GpuixView>) + Send + 'static,
+) -> Result<()> {
+    send_to_ui_thread(move |window, cx| window.update(cx, update))
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
+fn update_window_without_view_detached(
+    update: impl FnOnce(&mut gpui::Window, &mut gpui::App) + Send + 'static,
+) -> Result<()> {
+    send_to_ui_thread(move |window, cx| {
+        gpui::AnyWindowHandle::from(window).update(cx, move |_view, window, cx| update(window, cx))
+    })
+}
+
+// macOS runs hooks on this thread already; there is nothing to wait for.
+#[cfg(target_os = "macos")]
+fn update_window_detached(
+    update: impl FnOnce(&mut GpuixView, &mut gpui::Window, &mut gpui::Context<GpuixView>),
+) -> Result<()> {
+    update_window(update)
+}
+
+#[cfg(target_os = "macos")]
+fn update_window_without_view_detached(update: impl FnOnce(&mut gpui::Window, &mut gpui::App)) -> Result<()> {
+    update_window_without_view(update)
+}
+
+/// Koko patch: wake changed islands and notify the root, without
+/// window.refresh() (which disables every cache).
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", target_os = "freebsd"))]
+pub(crate) fn invalidate_islands(view: &mut GpuixView, window: &mut gpui::Window, cx: &mut gpui::Context<GpuixView>) {
+    if gpui::koko_motion_trace_enabled() { gpui::koko_motion_trace(format_args!("batch")); }
+    if !crate::subtree_transform::invalidate(view, window, cx) && !crate::subtree_translation::invalidate(view, window, cx) { crate::paint_replay::invalidate(view, window, cx); }
+}
+
 #[cfg(target_os = "macos")]
 fn invalidate_window() -> Result<()> {
-    update_window(|_view, window, cx| {
+    update_window(|view, window, cx| {
+        crate::cache_island::notify_pending_scrolls(view, cx);
         cx.notify();
         window.refresh();
     })
@@ -434,6 +602,8 @@ enum ClockControl {
 
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
 enum UiCommand {
+    /// Koko: one window update from a hook, run on the UI thread.
+    Run(Box<dyn FnOnce(gpui::WindowHandle<GpuixView>, &mut gpui::AsyncApp) + Send>),
     Invalidate,
     ActivateWindow,
     MinimizeWindow,
@@ -485,6 +655,10 @@ enum UiCommand {
         bytes: Vec<u8>,
         response: SyncSender<std::result::Result<(), String>>,
     },
+    SetSystemUiFont {
+        family: Option<String>,
+        response: SyncSender<()>,
+    },
     GetScrollOffset {
         id: u64,
         response: SyncSender<Option<[f64; 2]>>,
@@ -532,9 +706,10 @@ enum UiCommand {
         input: KeyInput,
         response: SyncSender<std::result::Result<(), String>>,
     },
-    #[cfg(all(target_os = "windows", feature = "test-support"))]
+    #[cfg(all(any(target_os = "windows", target_os = "linux", target_os = "freebsd"), feature = "test-support"))]
     CaptureScreenshot {
         path: String,
+        as_drawn: bool,
         response: SyncSender<std::result::Result<(), String>>,
     },
     Blur,
@@ -552,6 +727,42 @@ fn refresh_ui_window(
 }
 
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
+fn full_invalidate() -> bool {
+    static FULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FULL.get_or_init(|| std::env::var("KOKO_FULL_INVALIDATE").as_deref() == Ok("1"))
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
+/// How long a bounds query waits for the next frame before it answers with the last laid-out bounds.
+const BOUNDS_FRAME_WAIT: Duration = Duration::from_millis(250);
+
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
+/// Answer the automation bounds query (the checks' `getAutomationTree`) after the next frame. A minimized or hidden
+/// window draws no frame (Windows; Wayland sends no frame callback), and the caller would time out after 2 seconds and
+/// throw, so after `BOUNDS_FRAME_WAIT` the last laid-out bounds are sent instead, as macOS always does. Both paths run
+/// on the UI thread, where the bounds live. `getElementBounds`, which the app calls while rendering, answers at once.
+fn answer_after_frame<T: 'static>(
+    response: std::sync::mpsc::SyncSender<T>,
+    read: impl Fn() -> T + 'static,
+    cx: &mut gpui::AsyncApp,
+) -> impl FnOnce() + 'static {
+    let pending = std::rc::Rc::new(std::cell::RefCell::new(Some((response, read))));
+    let late = pending.clone();
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(BOUNDS_FRAME_WAIT).await;
+        if let Some((response, read)) = late.borrow_mut().take() {
+            response.send(read()).ok();
+        }
+    })
+    .detach();
+    move || {
+        if let Some((response, read)) = pending.borrow_mut().take() {
+            response.send(read()).ok();
+        }
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
 async fn run_ui_commands(
     mut commands: mpsc::UnboundedReceiver<UiCommand>,
     window: gpui::WindowHandle<GpuixView>,
@@ -559,7 +770,13 @@ async fn run_ui_commands(
 ) {
     while let Some(command) = commands.next().await {
         let result = match command {
-            UiCommand::Invalidate => refresh_ui_window(window, cx),
+            UiCommand::Run(job) => {
+                job(window, cx);
+                Ok(())
+            }
+            // KOKO_FULL_INVALIDATE=1 restores the full refresh (every cache off) for A/B runs.
+            UiCommand::Invalidate if full_invalidate() => refresh_ui_window(window, cx),
+            UiCommand::Invalidate => window.update(cx, invalidate_islands),
             UiCommand::ActivateWindow => window.update(cx, |_view, window, cx| {
                 cx.activate(true);
                 window.activate_window();
@@ -571,10 +788,10 @@ async fn run_ui_commands(
             UiCommand::ToggleFullscreen => {
                 window.update(cx, |_view, window, _cx| window.toggle_fullscreen())
             }
-            UiCommand::SetWindowTitle(title) => window.update(cx, move |view, window, cx| {
+            // Koko: notify only; window.refresh() would bypass every cached island.
+            UiCommand::SetWindowTitle(title) => window.update(cx, move |view, _window, cx| {
                 view.window_title = title;
                 cx.notify();
-                window.refresh();
             }),
             UiCommand::PromptForPaths { options, deferred } => {
                 let background_executor = cx.background_executor().clone();
@@ -683,6 +900,12 @@ async fn run_ui_commands(
                     response.send(view.register_font(bytes, window, cx)).ok();
                 })
             }
+            UiCommand::SetSystemUiFont { family, response } => {
+                window.update(cx, move |view, window, cx| {
+                    view.set_system_ui_font(family, window, cx);
+                    response.send(()).ok();
+                })
+            }
             UiCommand::GetScrollOffset { id, response } => {
                 let offset = VIRTUAL_LIST_STATES
                     .with(|cell| {
@@ -734,22 +957,21 @@ async fn run_ui_commands(
                 })
             }
             UiCommand::GetAutomationBounds { response } => {
+                let answer = answer_after_frame(response, crate::automation::all_bounds, cx);
                 window.update(cx, move |_view, window, cx| {
                     cx.notify();
                     window.refresh();
-                    window.on_next_frame(move |_window, _cx| {
-                        response.send(crate::automation::all_bounds()).ok();
-                    });
+                    window.on_next_frame(move |_window, _cx| answer());
                 })
             }
+            // Koko: the last painted bounds, at once, as macOS answers. GPUI runs next-frame callbacks before it draws,
+            // so the old wait for the next frame answered with these same bounds; its `window.refresh()` only made the
+            // frame after every query a full redraw with each cached island off. The composer and the dock read bounds
+            // while rendering, so typing into a long thread redrew the whole window per keystroke and starved the UI
+            // thread (2-3 s keystroke latency and 2 s bridge timeouts on Windows).
             UiCommand::GetElementBounds { id, response } => {
-                window.update(cx, move |_view, window, cx| {
-                    cx.notify();
-                    window.refresh();
-                    window.on_next_frame(move |_window, _cx| {
-                        response.send(crate::automation::get_bounds(id)).ok();
-                    });
-                })
+                response.send(crate::automation::get_bounds(id)).ok();
+                Ok(())
             }
             UiCommand::FocusElement(id) => window.update(cx, move |view, window, cx| {
                 view.request_focus(id, window, cx);
@@ -900,8 +1122,18 @@ async fn run_ui_commands(
                     .ok();
                 result
             }
-            #[cfg(all(target_os = "windows", feature = "test-support"))]
-            UiCommand::CaptureScreenshot { path, response } => {
+            #[cfg(all(any(target_os = "windows", target_os = "linux", target_os = "freebsd"), feature = "test-support"))]
+            // Koko: `as_drawn` saves the scene last presented, without the
+            // refresh (which rebuilds every cached island), so a stale island shows.
+            UiCommand::CaptureScreenshot { path, as_drawn: true, response } => window.update(cx, move |_view, window, _cx| {
+                let result = window
+                    .render_to_image()
+                    .map_err(|error| format!("Screenshot capture failed: {error}"))
+                    .and_then(|image| image.save(&path).map_err(|error| format!("Failed to save screenshot: {error}")));
+                response.send(result).ok();
+            }),
+            #[cfg(all(any(target_os = "windows", target_os = "linux", target_os = "freebsd"), feature = "test-support"))]
+            UiCommand::CaptureScreenshot { path, as_drawn: false, response } => {
                 let error_response = response.clone();
                 let result = window.update(cx, move |_view, window, cx| {
                     cx.notify();
@@ -975,6 +1207,10 @@ pub struct GpuixRenderer {
     /// so `tick()` cannot pump it; it only observes this flag.
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
     ui_running: Arc<AtomicBool>,
+    /// Koko: the window's document registries, fetched once. They are `Arc<Mutex<_>>`, so JS can use them without
+    /// a UI-thread round trip; off macOS that round trip waited out a frame on every streamed Markdown update.
+    markdown_registry: Mutex<std::sync::Weak<Mutex<crate::markdown_document::Registry>>>,
+    syntax_registry: Mutex<std::sync::Weak<Mutex<crate::syntax_document::Registry>>>,
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -996,7 +1232,9 @@ impl GpuixRenderer {
             .as_ref()
             .ok_or_else(|| Error::from_reason("GPUI application is not initialized"))?
             .unbounded_send(command)
-            .map_err(|_| Error::from_reason("The GPUI UI thread is not running"))
+            .map_err(|_| Error::from_reason("The GPUI UI thread is not running"))?;
+        BRIDGE_SENT.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 
     fn begin_path_prompt(&self, options: gpui::PathPromptOptions, deferred: PathPromptDeferred) {
@@ -1078,7 +1316,10 @@ impl GpuixRenderer {
 
     fn automation_bounds(&self) -> Result<HashMap<u64, crate::automation::ElementBounds>> {
         #[cfg(target_os = "macos")]
-        return Ok(crate::automation::all_bounds());
+        return update_window_without_view(|window, cx| {
+            window.koko_prepare_snapshot(cx);
+            crate::automation::all_bounds()
+        });
 
         #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
         {
@@ -1107,7 +1348,7 @@ impl GpuixRenderer {
         {
             let bounds = self.automation_bounds()?;
             let tree = self.tree.lock().unwrap();
-            return Ok(tree.elements_at(x, y, &|id| bounds.get(&id).copied()));
+            return Ok(tree.elements_at(x, y, &|id| bounds.get(&id).cloned()));
         }
 
         #[cfg(not(any(
@@ -1153,8 +1394,10 @@ impl GpuixRenderer {
     }
 
     fn request_invalidate(&self) -> Result<()> {
+        // Koko patch: wake changed islands and notify the root, without
+        // window.refresh() (which disables every cache).
         #[cfg(target_os = "macos")]
-        return invalidate_window();
+        return update_window(invalidate_islands);
 
         #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
         return self.send_ui_command(UiCommand::Invalidate);
@@ -1182,7 +1425,29 @@ impl GpuixRenderer {
             ui_commands: Mutex::new(None),
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
             ui_running: Arc::new(AtomicBool::new(false)),
+            markdown_registry: Mutex::new(std::sync::Weak::new()),
+            syntax_registry: Mutex::new(std::sync::Weak::new()),
         }
+    }
+
+    /// The open window's Markdown document registry; asks the UI thread only until one is known (or after the window
+    /// that owned it closed).
+    fn markdown_documents(&self) -> Result<crate::markdown_document::Shared> {
+        if let Some(registry) = self.markdown_registry.lock().unwrap().upgrade() {
+            return Ok(registry);
+        }
+        let registry = update_window(|view, _, _| view.markdown_documents.clone())?;
+        *self.markdown_registry.lock().unwrap() = Arc::downgrade(&registry);
+        Ok(registry)
+    }
+
+    fn syntax_documents(&self) -> Result<crate::syntax_document::Shared> {
+        if let Some(registry) = self.syntax_registry.lock().unwrap().upgrade() {
+            return Ok(registry);
+        }
+        let registry = update_window(|view, _, _| view.syntax_documents.clone())?;
+        *self.syntax_registry.lock().unwrap() = Arc::downgrade(&registry);
+        Ok(registry)
     }
 
     /// Initialize GPUI using the native event-loop architecture for this OS.
@@ -1256,6 +1521,7 @@ impl GpuixRenderer {
         let app = gpui::Application::with_platform(platform.platform())
             .with_quit_mode(gpui::QuitMode::LastWindowClosed);
         let app_handle = app.run_embedded(move |cx: &mut gpui::App| {
+            gpui::set_code_memory_collector(crate::large_alloc::code_small_after_frame);
             crate::custom_elements::input::init(cx);
             crate::custom_elements::img::init(cx);
             // After the other bindings: `set_menus` reads key equivalents out of
@@ -1266,15 +1532,18 @@ impl GpuixRenderer {
             } else {
                 crate::app_menu::init(&app_name, cx);
             }
-            let bounds = gpui::Bounds::centered(
-                None,
+            let bounds = crate::automation_display::centered(
                 gpui::size(gpui::px(width as f32), gpui::px(height as f32)),
                 cx,
             );
 
+            let ui_zoom = window_options.ui_zoom;
             match cx.open_window(
                 to_gpui_window_options(&window_options, bounds),
-                |_window, cx| {
+                |window, cx| {
+                    if let Some(zoom) = ui_zoom {
+                        window.set_ui_zoom(zoom as f32, cx);
+                    }
                     cx.new(|_| {
                         GpuixView::new(tree.clone(), callback.clone(), title, selection.clone())
                     })
@@ -1340,24 +1609,134 @@ impl GpuixRenderer {
             AreDpiAwarenessContextsEqual, GetThreadDpiAwarenessContext,
             SetProcessDpiAwarenessContext, SetThreadDpiAwarenessContext,
             DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+            DPI_AWARENESS_CONTEXT_SYSTEM_AWARE, DPI_AWARENESS_CONTEXT_UNAWARE,
+            DPI_AWARENESS_CONTEXT_UNAWARE_GDISCALED,
         };
 
         unsafe {
             let current = GetThreadDpiAwarenessContext();
-            if AreDpiAwarenessContextsEqual(current, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+            let source = if AreDpiAwarenessContextsEqual(current, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
                 .as_bool()
             {
-                return;
+                "already-per-monitor-v2"
+            } else if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).is_ok() {
+                "process-per-monitor-v2"
+            } else if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE).is_ok() {
+                "process-per-monitor"
+            } else if !SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).is_invalid() {
+                // Process awareness is already locked (node/bun manifest). This thread has no HWND yet.
+                "thread-per-monitor-v2"
+            } else {
+                "none"
+            };
+            // Record the awareness the thread really has, not only the call that
+            // succeeded: `dpiMode` is the source when it agrees with the result.
+            let actual = GetThreadDpiAwarenessContext();
+            let awareness = [
+                (DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, "per-monitor-v2"),
+                (DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE, "per-monitor"),
+                (DPI_AWARENESS_CONTEXT_SYSTEM_AWARE, "system"),
+                (DPI_AWARENESS_CONTEXT_UNAWARE_GDISCALED, "unaware-gdi-scaled"),
+                (DPI_AWARENESS_CONTEXT_UNAWARE, "unaware"),
+            ]
+            .into_iter()
+            .find(|(context, _)| AreDpiAwarenessContextsEqual(actual, *context).as_bool())
+            .map_or("unknown", |(_, name)| name);
+            let mode = if source.ends_with(awareness) { source } else { awareness };
+            if awareness != "per-monitor-v2" {
+                log::error!("per-monitor DPI awareness v2 is unavailable ({awareness}): windows may be bitmap-scaled");
             }
-            if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).is_ok() {
-                return;
-            }
-            if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE).is_ok() {
-                return;
-            }
-            // Process awareness is already locked (node/bun manifest). This thread has no HWND yet.
-            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            DPI_MODE.set(mode).ok();
+            DPI_SOURCE.set(source).ok();
         }
+    }
+
+    /// Koko: the platform client and DPI state of the open window, for the
+    /// platform checks: `platform` ("macos", "windows", "Wayland", "X11"),
+    /// `scaleFactor` (GPUI's, 1.25 at 125 %), `seat` (Wayland: whether the
+    /// compositor has a wl_seat; null elsewhere), and on Windows `dpiMode` (the
+    /// thread's real awareness, named after the call that set it when they
+    /// agree), `dpiSource` (that call) and `windowDpi` (`GetDpiForWindow`
+    /// equivalent: what the window's monitor reports).
+    #[napi]
+    pub fn get_platform_info(&self) -> Result<serde_json::Value> {
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", target_os = "freebsd"))]
+        {
+            let scale_factor = update_window_without_view(|window, _cx| window.scale_factor())?;
+            #[cfg(target_os = "macos")]
+            let platform = "macos";
+            #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
+            let platform = UI_PLATFORM.get().copied().unwrap_or("unknown");
+            #[cfg(target_os = "windows")]
+            let windows = {
+                let window_dpi = update_window_without_view(|window, _cx| {
+                    use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+                    match window.window_handle().map(|handle| handle.as_raw()) {
+                        Ok(RawWindowHandle::Win32(handle)) => unsafe {
+                            windows::Win32::UI::HiDpi::GetDpiForWindow(windows::Win32::Foundation::HWND(
+                                handle.hwnd.get() as *mut std::ffi::c_void,
+                            ))
+                        },
+                        _ => 0,
+                    }
+                })?;
+                serde_json::json!({
+                    "dpiMode": DPI_MODE.get().copied().unwrap_or("not-set"),
+                    "dpiSource": DPI_SOURCE.get().copied().unwrap_or("not-set"),
+                    "windowDpi": window_dpi,
+                })
+            };
+            #[cfg(not(target_os = "windows"))]
+            let windows = serde_json::Value::Null;
+            // Linux: whether the Wayland compositor has a wl_seat (null on X11).
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            let seat = gpui::wayland_seat();
+            #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+            let seat: Option<bool> = None;
+            return Ok(serde_json::json!({
+                "platform": platform,
+                "scaleFactor": scale_factor,
+                "seat": seat,
+                "windows": windows,
+            }));
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux", target_os = "freebsd")))]
+        Err(Error::from_reason("The production GPUIX renderer does not support this operating system"))
+    }
+
+    /// Koko: the light/dark appearance DWM draws the windows' title bar and system backdrop (Mica, Acrylic) in on
+    /// Windows: `"dark"`, `"light"`, or null to follow the system again (WP9). Windows only (returns false elsewhere):
+    /// macOS keeps setting each NSWindow's appearance itself (`shell/appearance.ts`), and an NSApplication override would
+    /// also change the system appearance the app reads.
+    #[napi]
+    pub fn set_window_appearance(&self, appearance: Option<String>) -> Result<bool> {
+        #[cfg(target_os = "windows")]
+        {
+            let appearance = match appearance.as_deref() {
+                None => None,
+                Some("dark") => Some(gpui::WindowAppearance::Dark),
+                Some("light") => Some(gpui::WindowAppearance::Light),
+                Some(other) => return Err(Error::from_reason(format!("unknown window appearance {other:?}"))),
+            };
+            update_window_without_view(move |_window, cx| cx.set_window_appearance(appearance))?;
+            return Ok(true);
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = appearance;
+            Ok(false)
+        }
+    }
+
+    /// Koko: whether the open window's renderer draws `backdrop` filters (WP9). `kokoCapabilities().backdrop` says
+    /// whether this build can; this says whether the window does: false on wgpu when its surface cannot be copied from,
+    /// and everywhere off macOS with `KOKO_BACKDROP_FILTER=0`. Without it the app gives frosted surfaces dense fills.
+    #[napi]
+    pub fn backdrop_filter_supported(&self) -> Result<bool> {
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", target_os = "freebsd"))]
+        return update_window_without_view(|window, _cx| window.backdrop_filter_supported());
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux", target_os = "freebsd")))]
+        Err(Error::from_reason("The production GPUIX renderer does not support this operating system"))
     }
 
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
@@ -1416,6 +1795,12 @@ impl GpuixRenderer {
                     application
                         .with_quit_mode(gpui::QuitMode::LastWindowClosed)
                         .run(move |cx| {
+                            UI_PLATFORM.set(if cfg!(target_os = "windows") { "windows" } else { cx.compositor_name() }).ok();
+                            // The notification identity JavaScript chose at startup goes in before the window exists: on
+                            // Windows the process AppUserModelID then covers the first window (taskbar grouping, toasts).
+                            if let Some((identifier, name)) = crate::system_notifications::early_identity() {
+                                cx.set_app_identity(&identifier, &name);
+                            }
                             crate::custom_elements::input::init(cx);
                             crate::custom_elements::img::init(cx);
                             if terminal {
@@ -1424,17 +1809,38 @@ impl GpuixRenderer {
                             let size = gpui::size(gpui::px(width as f32), gpui::px(height as f32));
                             // A layer-shell surface is positioned by the compositor from its
                             // anchor, so it opens at the origin; a normal window is centered.
+                            // Koko (WP3): a saved frame (off macOS; macOS restores AppKit's frame
+                            // string). GPUI places it as given (X11 takes the origin unchecked), so a
+                            // frame whose title bar is on no connected display (a monitor unplugged
+                            // since) is centered on the primary one instead.
+                            let saved = match (window_options.x, window_options.y) {
+                                (Some(x), Some(y)) if window_options.layer_shell.is_none() => {
+                                    let frame = gpui::Bounds { origin: gpui::point(gpui::px(x as f32), gpui::px(y as f32)), size };
+                                    crate::window_chrome::on_a_display(frame, cx).then_some(frame)
+                                }
+                                _ => None,
+                            };
                             let bounds = if window_options.layer_shell.is_some() {
                                 gpui::Bounds {
                                     origin: gpui::point(gpui::px(0.0), gpui::px(0.0)),
                                     size,
                                 }
+                            } else if let Some(frame) = saved {
+                                frame
                             } else {
-                                gpui::Bounds::centered(None, size, cx)
+                                crate::automation_display::centered(size, cx)
                             };
+                            let mut gpui_options = to_gpui_window_options(&window_options, bounds);
+                            if let Some(display) = window_options.display.as_deref().filter(|_| saved.is_some()).and_then(|uuid| crate::window_chrome::display_for(uuid, cx)) {
+                                gpui_options.display_id = Some(display);
+                            }
+                            let ui_zoom = window_options.ui_zoom;
                             let window = match cx.open_window(
-                                to_gpui_window_options(&window_options, bounds),
-                                |_window, cx| {
+                                gpui_options,
+                                |window, cx| {
+                                    if let Some(zoom) = ui_zoom {
+                                        window.set_ui_zoom(zoom as f32, cx);
+                                    }
                                     cx.new(|_| GpuixView::new(tree, callback, title, selection))
                                 },
                             ) {
@@ -1450,6 +1856,11 @@ impl GpuixRenderer {
                                 }
                             };
 
+                            if let Ok(counters) = window.update(cx, |_view, window, _cx| window.frame_counters()) {
+                                *WINDOW_FRAMES.lock().unwrap() = Some(counters);
+                            }
+                            WINDOW_OPEN.store(true, Ordering::Release);
+                            cx.on_window_closed(|_cx, _id| WINDOW_OPEN.store(false, Ordering::Release)).detach();
                             cx.spawn(async move |cx| {
                                 run_ui_commands(command_receiver, window, cx).await;
                             })
@@ -1462,6 +1873,10 @@ impl GpuixRenderer {
                         });
                 }));
                 ui_running.store(false, Ordering::Release);
+                WINDOW_OPEN.store(false, Ordering::Release);
+                if let Some(hook) = UI_EXIT_WAKE.lock().unwrap().take() {
+                    hook();
+                }
 
                 let error = match result {
                     Ok(()) => {
@@ -1483,6 +1898,7 @@ impl GpuixRenderer {
             .map_err(|_| Error::from_reason("The GPUI UI thread stopped during initialization"))?
             .map_err(Error::from_reason)?;
 
+        *UI_BRIDGE.lock().unwrap() = Some(command_sender.clone());
         *self.ui_commands.lock().unwrap() = Some(command_sender);
         TERMINAL_MODE.store(terminal, std::sync::atomic::Ordering::Release);
         *self.initialized.lock().unwrap() = true;
@@ -1516,6 +1932,7 @@ impl GpuixRenderer {
             apply_batch_to_tree(&mut tree, json.as_bytes()).map_err(Error::from_reason)?;
         let dirty = tree.take_dirty();
         drop(tree);
+        if destroyed.len() >= 64 { crate::large_alloc::code_small_request(); }
         // A re-render that changed nothing sends a batch of identical resends.
         // Waking the window for it makes it rebuild and diff the whole element
         // tree to draw the frame it already has.
@@ -1539,12 +1956,14 @@ impl GpuixRenderer {
 
         #[cfg(target_os = "macos")]
         {
+            crate::idle_memory::tick_pool();
             let running = EMBEDDED_PLATFORM.with(|p| {
                 p.borrow()
                     .as_ref()
                     .map(|platform| platform.pump_events())
                     .unwrap_or(false)
             });
+            crate::large_alloc::code_small_collect();
             return Ok(running);
         }
 
@@ -1574,8 +1993,12 @@ impl GpuixRenderer {
     }
 
 
-    /// Wake JavaScript after the display link queues a frame. Returns true on macOS,
-    /// false on other platforms. Call tick() in the callback; it never blocks.
+    /// Wake JavaScript after a native frame. macOS: the display link queued one.
+    /// Windows and Linux: only when the GPUI UI thread exits, the one event
+    /// tick() reports there (it pumps nothing; animations use
+    /// subscribeAnimationFrames). Returns true on those platforms, so the JS
+    /// loop runs on wakes plus its fallback timer instead of an 8 ms poll.
+    /// Call tick() in the callback; it never blocks.
     /// Wakes coalesce while JavaScript is busy and do not keep the process alive.
     /// Pass null to clear the callback. Already queued callbacks may still arrive.
     #[napi]
@@ -1611,20 +2034,119 @@ impl GpuixRenderer {
                     Ok(())
                 })?;
             set_wake_hook(Some(Arc::new(move || {
-                if !pending.swap(true, Ordering::AcqRel)
-                    && wake.call((), ThreadsafeFunctionCallMode::NonBlocking) != napi::Status::Ok
-                {
+                if pending.swap(true, Ordering::AcqRel) {
+                    return;
+                }
+                if wake.call((), ThreadsafeFunctionCallMode::NonBlocking) == napi::Status::Ok {
+                    FRAME_WAKES.fetch_add(1, Ordering::Relaxed);
+                } else {
                     pending.store(false, Ordering::Release);
                 }
             })));
             return Ok(true);
         }
 
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
+        {
+            let Some(callback) = callback else {
+                UI_EXIT_WAKE.lock().unwrap().take();
+                return Ok(true);
+            };
+            if !self.is_initialized() {
+                return Err(Error::from_reason(
+                    "Call init() before setting a frame wake callback",
+                ));
+            }
+            let pending = Arc::new(AtomicBool::new(false));
+            let handled = pending.clone();
+            let wake = callback
+                .build_threadsafe_function::<()>()
+                .callee_handled::<false>()
+                .weak::<true>()
+                .build_callback(move |_| {
+                    handled.store(false, Ordering::Release);
+                    Ok(())
+                })?;
+            let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                if pending.swap(true, Ordering::AcqRel) {
+                    return;
+                }
+                if wake.call((), ThreadsafeFunctionCallMode::NonBlocking) == napi::Status::Ok {
+                    FRAME_WAKES.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    pending.store(false, Ordering::Release);
+                }
+            });
+            *UI_EXIT_WAKE.lock().unwrap() = Some(hook);
+            // The UI thread may have exited before the hook was in place.
+            if !self.ui_running.load(Ordering::Acquire) {
+                if let Some(hook) = UI_EXIT_WAKE.lock().unwrap().take() {
+                    hook();
+                }
+            }
+            return Ok(true);
+        }
+
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "windows",
+            target_os = "linux",
+            target_os = "freebsd"
+        )))]
         {
             let _ = callback;
             Ok(false)
         }
+    }
+
+    /// Koko: UI-thread bridge and frame-wake counters since launch, for
+    /// perf/bench. `bridged` is false on macOS, where hooks run on the JS thread
+    /// and the bridge counters stay 0. Windows/Linux (null on macOS): this
+    /// window's frames that drew (`drawnFrames`) or only ran next-frame callbacks
+    /// (`callbackFrames`), `servedFrames` their sum, and `processServedFrames`
+    /// every window's. Divide count deltas by the `servedFrames` delta for calls
+    /// per frame. `frameWakes` counts JS wakes queued (off macOS: the exit wake).
+    #[napi]
+    pub fn get_bridge_stats(&self) -> serde_json::Value {
+        #[cfg(target_os = "macos")]
+        return serde_json::json!({
+            "bridged": false,
+            "sent": 0,
+            "waited": 0,
+            "waitMs": 0.0,
+            "servedFrames": null,
+            "drawnFrames": null,
+            "callbackFrames": null,
+            "processServedFrames": null,
+            "frameWakes": FRAME_WAKES.load(std::sync::atomic::Ordering::Relaxed),
+            "platform": "macos",
+        });
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
+        {
+            let platform = UI_PLATFORM.get().copied().unwrap_or("unknown");
+            let (drawn, callbacks_only) = WINDOW_FRAMES.lock().unwrap().as_ref().map_or((0, 0), |counters| {
+                (counters.drawn.load(Ordering::Relaxed), counters.callbacks_only.load(Ordering::Relaxed))
+            });
+            return serde_json::json!({
+                "bridged": true,
+                "sent": BRIDGE_SENT.load(Ordering::Relaxed),
+                "waited": BRIDGE_WAITED.load(Ordering::Relaxed),
+                "waitMs": BRIDGE_WAIT_NANOS.load(Ordering::Relaxed) as f64 / 1e6,
+                "servedFrames": drawn + callbacks_only,
+                "drawnFrames": drawn,
+                "callbackFrames": callbacks_only,
+                "processServedFrames": gpui::served_frame_count(),
+                "frameWakes": FRAME_WAKES.load(Ordering::Relaxed),
+                "platform": platform,
+            });
+        }
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "windows",
+            target_os = "linux",
+            target_os = "freebsd"
+        )))]
+        serde_json::json!({ "bridged": false })
     }
 
     /// Whether JavaScript must call tick() until it returns false.
@@ -1813,6 +2335,91 @@ impl GpuixRenderer {
         Err(Error::from_reason("Unsupported operating system"))
     }
 
+    /// Koko WP5: the app's identity for system notifications. Windows: the
+    /// AppUserModelID toasts are shown under (the installer's Start-menu shortcut
+    /// carries the same one) and the name in the registry fallback; Linux: the
+    /// desktop entry and icon name (`<identifier>.desktop`) and the app name.
+    /// Call once at startup, before the first notification. Windows and Linux
+    /// only: macOS notifies through its UserNotifications companion.
+    #[napi]
+    pub fn set_app_identity(&self, identifier: String, name: String) -> Result<()> {
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
+        return update_window_without_view(move |_window, cx| cx.set_app_identity(&identifier, &name));
+
+        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "freebsd")))]
+        {
+            let _ = (identifier, name);
+            Err(Error::from_reason("System notifications through the addon are Windows and Linux only"))
+        }
+    }
+
+    /// Koko WP5: post a notification. A later post with the same `tag`
+    /// replaces it where the platform can (Windows toast tag, Linux
+    /// `replaces_id`). `silent` posts it without a sound. Delivery problems (no
+    /// daemon, notifications disabled) are logged, not thrown: ask
+    /// `systemNotificationStatus` first.
+    #[napi]
+    pub fn show_system_notification(&self, tag: String, title: String, body: String, silent: Option<bool>) -> Result<()> {
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
+        return update_window_without_view_detached(move |_window, cx| {
+            cx.show_system_notification(gpui::SystemNotification {
+                tag: tag.into(),
+                title: title.into(),
+                body: body.into(),
+                actions: Vec::new(),
+                silent: silent.unwrap_or(false),
+            })
+        });
+
+        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "freebsd")))]
+        {
+            let _ = (tag, title, body, silent);
+            Err(Error::from_reason("System notifications through the addon are Windows and Linux only"))
+        }
+    }
+
+    /// Koko WP5: withdraw a notification by tag. Best effort (Windows hides the
+    /// toast, Linux closes the server-side notification; neither does anything for
+    /// a tag that has none).
+    #[napi]
+    pub fn dismiss_system_notification(&self, tag: String) -> Result<()> {
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
+        return update_window_without_view_detached(move |_window, cx| cx.dismiss_system_notification(&tag));
+
+        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "freebsd")))]
+        {
+            let _ = tag;
+            Err(Error::from_reason("System notifications through the addon are Windows and Linux only"))
+        }
+    }
+
+    /// Koko WP5: called with `{ tag, action }` when the user clicks a
+    /// notification (`action` is null for the body). The window is raised first.
+    /// `null` stops reporting.
+    #[napi]
+    pub fn set_system_notification_callback(&self, callback: Option<ThreadsafeFunction<serde_json::Value>>) -> Result<()> {
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
+        return update_window_without_view(move |window, cx| {
+            crate::system_notifications::set_click_callback(window.window_handle(), cx, callback)
+        });
+
+        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "freebsd")))]
+        {
+            let _ = callback;
+            Err(Error::from_reason("System notifications through the addon are Windows and Linux only"))
+        }
+    }
+
+    /// Koko WP5: a JSON string `{"status":…,"markup":…}`. `status` is `granted`, `denied` (the user
+    /// turned this app's notifications off, Windows) or `unsupported` (no
+    /// notification service); `markup` (Linux) is whether the server renders
+    /// markup in a body, null when unknown. Resolves off the JS thread.
+    /// `identifier` is the same one `setAppIdentity` got.
+    #[napi]
+    pub fn system_notification_status(&self, identifier: String) -> napi::bindgen_prelude::AsyncTask<crate::system_notifications::StatusTask> {
+        napi::bindgen_prelude::AsyncTask::new(crate::system_notifications::StatusTask::new(identifier))
+    }
+
     /// Bring the window forward and give it focus. This is how a window opened
     /// with `show: false` or `focus: false` is revealed later.
     #[napi]
@@ -1857,7 +2464,599 @@ impl GpuixRenderer {
         ))
     }
 
-    /// Run the native zoom or maximize operation.
+    /// Koko: answer an intercepted key (`interceptKeys`). Queued, not waited for: the UI thread already holds the key
+    /// and replays it when the answer arrives, so JS has nothing to wait for. Off macOS a waited call threw after 2 s
+    /// whenever the UI thread was busy, and the throw escaped the key handler as an uncaught error.
+    #[napi]
+    pub fn resolve_key_event(&self, token: u32, prevented: bool) -> Result<()> {
+        update_window_without_view_detached(move |window, cx| crate::key_intercept::resolve(token, prevented, window, cx))
+    }
+
+    /// Koko (checks): keep the GPUI UI thread busy for `ms` milliseconds (at most 10 s), queued behind the commands
+    /// already sent, as a slow frame would. Off macOS only: on macOS the UI runs on the JS thread.
+    #[napi]
+    pub fn stall_ui_thread(&self, ms: u32) -> Result<()> {
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
+        return send_to_ui_thread(move |_window, _cx| {
+            std::thread::sleep(Duration::from_millis(u64::from(ms.min(10_000))));
+            Ok(())
+        });
+        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "freebsd")))]
+        {
+            let _ = ms;
+            Err(Error::from_reason("stallUiThread needs a separate UI thread (Linux and Windows)"))
+        }
+    }
+
+    /// Koko: close the window as its close button would (the close guard, if
+    /// set, is asked first). With the last window gone the app quits and tick()
+    /// returns false; the platform checks use it to see the UI-exit wake.
+    #[napi]
+    pub fn close_window(&self) -> Result<()> {
+        update_window_without_view_detached(|window, _cx| crate::close_guard::request(window))
+    }
+
+    /// Koko (WP3): the title bar's window state: decorations and tiling,
+    /// maximized/fullscreen/active, supported controls, the desktop's button
+    /// layout (Linux), appearance and reduced motion (Windows). See `window_chrome.rs`.
+    #[napi]
+    pub fn get_window_chrome(&self) -> Result<serde_json::Value> {
+        return update_window_without_view(|window, cx| crate::window_chrome::chrome(window, cx));
+    }
+
+    /// Koko (WP3): call `callback` with the new `getWindowChrome` state when it changes. `null` stops.
+    #[napi]
+    pub fn set_window_chrome_callback(&self, callback: Option<ThreadsafeFunction<serde_json::Value>>) -> Result<()> {
+        return update_window(move |_view, window, cx| crate::window_chrome::observe(callback, window, cx));
+    }
+
+    /// Koko (#292): zoom the whole interface (1 = actual size; clamped to 0.25–4) and, when
+    /// given, set the window's minimum content size in OS points first (a smaller window grows
+    /// to it). Answers `getUiZoom`'s report for the zoom applied.
+    #[napi]
+    pub fn set_ui_zoom(&self, zoom: f64, min_width: Option<f64>, min_height: Option<f64>) -> Result<serde_json::Value> {
+        let min = min_width.zip(min_height);
+        return update_window_without_view(move |window, cx| crate::ui_zoom::apply(window, cx, zoom, min));
+    }
+
+    /// Koko (#292): `{ zoom, scale, displayWidth, displayHeight }`: the interface zoom, the
+    /// display's own scale factor and the visible size of the window's display in OS points.
+    #[napi]
+    pub fn get_ui_zoom(&self) -> Result<serde_json::Value> {
+        return update_window_without_view(|window, cx| crate::ui_zoom::report(window, cx));
+    }
+
+    /// Koko (#292): move the macOS traffic lights (OS points from the window's top-left; the
+    /// `trafficLightX`/`trafficLightY` window options), so they stay centred in a zoomed title
+    /// bar. A no-op elsewhere.
+    #[napi]
+    pub fn set_traffic_light_position(&self, x: f64, y: f64) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        return update_window_without_view(move |window, _cx| window.set_traffic_light_position(gpui::point(gpui::px(x as f32), gpui::px(y as f32))));
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (x, y);
+            Ok(())
+        }
+    }
+
+    /// Koko (#292): which of the macOS View menu's Zoom in, Zoom out and Actual size can be
+    /// chosen now (a no-op elsewhere).
+    #[napi]
+    pub fn set_zoom_menu_state(&self, zoom_in: bool, zoom_out: bool, actual_size: bool) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        return update_window_without_view(move |window, _cx| crate::app_menu::set_zoom_items(zoom_in, zoom_out, actual_size, window));
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (zoom_in, zoom_out, actual_size);
+            Ok(())
+        }
+    }
+
+    /// Koko (#292): called with `zoomIn`, `zoomOut` or `actualSize` when one of the View
+    /// menu's zoom items is chosen with the pointer (macOS). Their shortcuts reach the window
+    /// key listener as ordinary keys. `null` stops.
+    #[napi]
+    pub fn set_menu_command_callback(&self, callback: Option<ThreadsafeFunction<String>>) -> Result<()> {
+        crate::ui_zoom::set_menu_callback(callback);
+        Ok(())
+    }
+
+    /// Koko (WP3): the frame to save, `{ state, x, y, width, height, display }`.
+    #[napi]
+    pub fn get_window_bounds(&self) -> Result<serde_json::Value> {
+        return update_window_without_view(|window, cx| crate::window_chrome::bounds(window, cx));
+    }
+
+    /// Koko (WP3): hand an edge or corner drag to the compositor (client-side decorations on Linux).
+    /// `top`, `top-right`, `right`, `bottom-right`, `bottom`, `bottom-left`, `left`, `top-left`.
+    #[napi]
+    pub fn start_window_resize(&self, edge: String) -> Result<()> {
+        let edge = crate::window_chrome::resize_edge(&edge)?;
+        return update_window_without_view_detached(move |window, _cx| window.start_window_resize(edge));
+    }
+
+    /// Koko (WP3): the compositor's window menu at a window position (Linux).
+    #[napi]
+    pub fn show_window_menu(&self, x: f64, y: f64) -> Result<()> {
+        return update_window_without_view_detached(move |window, _cx| window.show_window_menu(gpui::point(gpui::px(x as f32), gpui::px(y as f32))));
+    }
+
+    /// Koko (WP3): what a double click on a drag region does on Linux:
+    /// `maximize` (default), `minimize`, `menu` or `none`. macOS and Windows use the system's.
+    #[napi]
+    pub fn set_titlebar_double_click(&self, action: String) -> Result<()> {
+        crate::window_chrome::set_double_click(&action)
+    }
+
+    #[napi]
+    pub fn set_close_guard(&self, enabled: bool) -> Result<()> {
+        return update_window(move |view, window, cx| crate::close_guard::install(if enabled { view.event_callback.clone() } else { None }, window, cx));
+    }
+
+    #[napi]
+    pub fn resolve_close_request(&self, token: u32, allow: bool) -> Result<()> {
+        return update_window_without_view(move |window, _cx| crate::close_guard::resolve(token, allow, window));
+    }
+
+    #[napi]
+    pub fn get_input_selection(&self, element_id: f64) -> Result<serde_json::Value> {
+        let id = to_element_id(element_id)?;
+        // #215: off macOS the UI thread's last published selection, without a waited round trip.
+        #[cfg(not(target_os = "macos"))]
+        if !crate::key_intercept::keys_queued() {
+            if let Some(selection) = crate::custom_elements::input::mirrored_selection(id) {
+                return Ok(selection);
+            }
+        }
+        return update_window_without_view(move |_, cx| crate::custom_elements::input::input_selection(id, cx))?;
+    }
+
+    #[napi]
+    pub fn set_input_selection(&self, element_id: f64, start: f64, end: f64, reversed: bool) -> Result<()> {
+        let id = to_element_id(element_id)?;
+        let start = crate::custom_elements::input::utf16_offset(start)?;
+        let end = crate::custom_elements::input::utf16_offset(end)?;
+        return update_window_without_view(move |_, cx| crate::custom_elements::input::select_input(id, start, end, reversed, cx))?;
+    }
+
+    #[napi]
+    pub fn edit_input(&self, element_id: f64, edit: serde_json::Value) -> Result<()> {
+        let id = to_element_id(element_id)?;
+        return update_window_without_view(move |window, cx| crate::custom_elements::input::edit_input(id, edit, window, cx))?;
+    }
+
+    #[napi]
+    pub fn get_text_selection(&self) -> serde_json::Value {
+        self.selection.lock().ranges()
+    }
+
+    #[napi]
+    pub fn set_text_selection(&self, element_id: f64, sub: f64, start: f64, end: f64) -> Result<()> {
+        let id = to_element_id(element_id)?;
+        let selection = self.selection.clone();
+        let tree = self.tree.clone();
+        let sub = crate::custom_elements::input::utf16_offset(sub)?;
+        let start = crate::custom_elements::input::utf16_offset(start)?;
+        let end = crate::custom_elements::input::utf16_offset(end)?;
+        return update_window_without_view(move |window, _cx| {
+            crate::text::paint::select_text(&selection, &tree.lock().unwrap(), id, sub, start, end)?;
+            window.refresh();
+            Ok(())
+        })?;
+    }
+
+    #[napi]
+    pub fn add_layout_observer(&self, target: serde_json::Value, callback: ThreadsafeFunction<serde_json::Value>) -> Result<u32> {
+        let token = crate::layout_observer::next_token()?;
+        // On macOS this runs now and a refused target throws. Off macOS it is queued, not
+        // waited for (each mounted transcript row adds one while scrolling): a refused
+        // target reaches the callback as its error, and a later remove or waited call
+        // runs after it.
+        #[cfg(target_os = "macos")]
+        return update_window(move |view, _, cx| {
+            view.layout_observers.borrow_mut().add(token, target, callback, &view.tree.lock().unwrap()).map_err(|(error, _)| error)?;
+            cx.notify();
+            Ok(token)
+        })?;
+        #[cfg(not(target_os = "macos"))]
+        {
+            update_window_detached(move |view, _, cx| {
+                let added = view.layout_observers.borrow_mut().add(token, target, callback, &view.tree.lock().unwrap());
+                match added {
+                    Ok(()) => cx.notify(),
+                    Err((error, callback)) => {
+                        callback.call(Err(error), ThreadsafeFunctionCallMode::NonBlocking);
+                    }
+                }
+            })?;
+            Ok(token)
+        }
+    }
+    #[napi]
+    pub fn remove_layout_observer(&self, token: u32) -> Result<()> {
+        update_window_detached(move |view, _, _| view.layout_observers.borrow_mut().remove(token))
+    }
+    #[napi]
+    pub fn is_layout_observer_active(&self, token: u32) -> Result<bool> {
+        update_window(move |view, _, _| view.layout_observers.borrow().contains(token))
+    }
+    #[napi]
+    pub fn create_syntax_document(&self, options: serde_json::Value) -> Result<napi::bindgen_prelude::AsyncTask<crate::syntax_document::ParseTask>> {
+        let registry = self.syntax_documents()?;
+        Ok(napi::bindgen_prelude::AsyncTask::new(crate::syntax_document::Registry::prepare(registry, None, options)?))
+    }
+    #[napi]
+    pub fn update_syntax_document(&self, id: String, options: serde_json::Value) -> Result<napi::bindgen_prelude::AsyncTask<crate::syntax_document::ParseTask>> {
+        let registry = self.syntax_documents()?;
+        Ok(napi::bindgen_prelude::AsyncTask::new(crate::syntax_document::Registry::prepare(registry, Some(id), options)?))
+    }
+    #[napi]
+    pub fn release_syntax_document(&self, id: String) -> Result<()> {
+        // On the registry itself, like create and update: queued to the UI thread, a release could land after a
+        // create sent later and leave its bytes counted against the budget.
+        let registry = self.syntax_documents()?;
+        registry.lock().unwrap().release(&id);
+        crate::large_alloc::code_small_request();
+        Ok(())
+    }
+    #[napi]
+    pub fn get_syntax_document_text(&self, id: String, revision: u32) -> Result<String> {
+        self.syntax_documents()?.lock().unwrap().source(&id, revision)
+    }
+    #[napi]
+    pub fn get_syntax_document_stats(&self) -> Result<serde_json::Value> {
+        Ok(self.syntax_documents()?.lock().unwrap().stats())
+    }
+    #[napi]
+    pub fn set_input_decorations(&self, element_id: f64, decorations: serde_json::Value, expected_value: String) -> Result<()> {
+        let id = to_element_id(element_id)?;
+        #[cfg(target_os = "macos")]
+        return update_window_without_view(move |_, cx| crate::custom_elements::input::set_input_decorations(id, decorations, expected_value, cx))?;
+        // Koko: queued, not waited for: the composer sets them on every keystroke. Malformed decorations still throw
+        // here; a refusal on the UI thread (the input changed before they arrived, or is composing) is the expected
+        // outcome when typing outruns JS, and the next change sets them again.
+        #[cfg(not(target_os = "macos"))]
+        crate::custom_elements::input::validate_input_decorations(&decorations)?;
+        #[cfg(not(target_os = "macos"))]
+        update_window_without_view_detached(move |_, cx| {
+            if let Err(error) = crate::custom_elements::input::set_input_decorations(id, decorations, expected_value, cx) {
+                log::debug!("input decorations not applied: {error}");
+            }
+        })
+    }
+    #[napi]
+    pub fn hit_test_input_decoration(&self, element_id: f64, x: f64, y: f64) -> Result<Option<String>> {
+        let id = to_element_id(element_id)?;
+        update_window_without_view(move |_, cx| crate::custom_elements::input::hit_test_input_decoration(id, x, y, cx))?
+    }
+    #[napi]
+    pub fn subscribe_animation_frames(&self, callback: ThreadsafeFunction<serde_json::Value>) -> Result<u32> {
+        #[cfg(target_os = "macos")]
+        return update_window(move |view, window, _| crate::frame_clock::add(view.frame_clock.clone(), callback, window))?;
+        // Koko: queued, not waited for (see `frame_clock::add_with_token`); an acknowledge or unsubscribe sent later
+        // runs after it, in order.
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
+        {
+            static NEXT_FRAME_TOKEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let token = NEXT_FRAME_TOKEN.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            if token == 0 {
+                return Err(Error::from_reason("Frame tokens exhausted"));
+            }
+            update_window_detached(move |view, window, _| {
+                if let Err(error) = crate::frame_clock::add_with_token(view.frame_clock.clone(), token, callback, window) {
+                    log::error!("animation frame subscription {token} failed: {error}");
+                }
+            })?;
+            return Ok(token);
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux", target_os = "freebsd")))]
+        {
+            let _ = callback;
+            Err(Error::from_reason("Unsupported operating system"))
+        }
+    }
+    #[napi]
+    pub fn acknowledge_animation_frame(&self, token: u32) -> Result<()> {
+        update_window_detached(move |view, window, _| crate::frame_clock::ack(&view.frame_clock, token, window))
+    }
+    #[napi]
+    pub fn unsubscribe_animation_frames(&self, token: u32) -> Result<()> {
+        update_window_detached(move |view, _, _| crate::frame_clock::remove(&view.frame_clock, token))
+    }
+    #[napi]
+    pub fn read_clipboard_image(&self) -> Result<Option<crate::clipboard::ClipboardImage>> {
+        let image = update_window_without_view(|_, cx| {
+            cx.read_from_clipboard().and_then(|item| item.into_entries().find_map(|entry| {
+                if let gpui::ClipboardEntry::Image(image) = entry {
+                    Some((image.bytes().to_vec(), image.format().mime_type().to_owned(), format!("clipboard.{}", image.format().extension())))
+                } else { None }
+            }))
+        })?;
+        Ok(image.map(|(bytes, media_type, name)| crate::clipboard::ClipboardImage { data: bytes.into(), media_type, name }))
+    }
+    #[napi]
+    pub fn read_clipboard_paths(&self) -> Result<Vec<String>> {
+        update_window_without_view(|_, cx| {
+            cx.read_from_clipboard().map(|item| item.into_entries().flat_map(|entry| {
+                if let gpui::ClipboardEntry::ExternalPaths(paths) = entry {
+                    paths.paths().iter().filter_map(|path| path.to_str().map(str::to_owned)).collect::<Vec<_>>()
+                } else { Vec::new() }
+            }).collect()).unwrap_or_default()
+        })
+    }
+    #[napi]
+    pub fn simulate_file_drag(&self, x: f64, y: f64, paths: Vec<String>, phase: String) -> Result<()> {
+        if !x.is_finite() || !y.is_finite() { return Err(Error::from_reason("Expected a finite position")); }
+        update_window_without_view(move |window, cx| {
+            use gpui::InputEvent;
+            let position=gpui::point(gpui::px(x as f32),gpui::px(y as f32));
+            match phase.as_str() {
+                "enter" => {
+                    let paths=gpui::ExternalPaths(paths.into_iter().map(std::path::PathBuf::from).collect());
+                    window.dispatch_event(gpui::FileDropEvent::Entered { position, paths }.to_platform_input(),cx);
+                    window.dispatch_event(gpui::FileDropEvent::Pending { position }.to_platform_input(),cx);
+                }
+                "move" => { window.dispatch_event(gpui::FileDropEvent::Pending { position }.to_platform_input(),cx); }
+                _ => { window.dispatch_event(gpui::FileDropEvent::Ended.to_platform_input(),cx); }
+            }
+        })
+    }
+    #[napi]
+    pub fn simulate_file_drop(&self, x: f64, y: f64, paths: Vec<String>) -> Result<()> {
+        if !x.is_finite() || !y.is_finite() || paths.is_empty() { return Err(Error::from_reason("Expected a finite position and nonempty paths")); }
+        update_window_without_view(move |window, cx| {
+            use gpui::InputEvent;
+            let position=gpui::point(gpui::px(x as f32),gpui::px(y as f32));
+            let paths=gpui::ExternalPaths(paths.into_iter().map(std::path::PathBuf::from).collect());
+            window.dispatch_event(gpui::FileDropEvent::Entered { position, paths }.to_platform_input(),cx);
+            window.dispatch_event(gpui::FileDropEvent::Pending { position }.to_platform_input(),cx);
+            window.dispatch_event(gpui::FileDropEvent::Submit { position }.to_platform_input(),cx);
+            window.dispatch_event(gpui::FileDropEvent::Ended.to_platform_input(),cx);
+        })
+    }
+    #[napi]
+    pub fn get_motion_capabilities(&self) -> serde_json::Value {
+        serde_json::json!({"rotate":true,"physicalSprings":true,"paintClip":true})
+    }
+    #[napi]
+    pub fn set_subtree_translation(&self, element_id: u32, translation: serde_json::Value) -> Result<()> {
+        let x=translation.get("translateX").and_then(|v|v.as_f64()).unwrap_or(0.);
+        let y=translation.get("translateY").and_then(|v|v.as_f64()).unwrap_or(0.);
+        if !x.is_finite() || !y.is_finite() || x.abs()>f32::MAX as f64 || y.abs()>f32::MAX as f64 {return Err(Error::from_reason("Translation must fit finite logical pixels"));}
+        self.tree.lock().unwrap().set_custom_prop(element_id as u64,"paintTranslate".into(),serde_json::json!({"initial":false,"animate":{"translateX":x,"translateY":y},"transition":{"duration":0}}));
+        self.request_invalidate()
+    }
+    #[napi]
+    pub fn simulate_scroll_phase(&self, x:f64, y:f64, delta_x:f64, delta_y:f64, phase:String, modifiers:Option<String>) -> Result<()> {
+        let phase=crate::automation::parse_scroll_phase(&phase).ok_or_else(||Error::from_reason("Unknown native scroll phase"))?;
+        let modifiers=crate::automation::parse_modifiers(modifiers.as_deref());
+        #[cfg(any(target_os="macos",target_os="windows",target_os="linux",target_os="freebsd"))]
+        return update_window_without_view(move |window,cx| {
+            window.dispatch_event(gpui::PlatformInput::ScrollWheel(gpui::ScrollWheelEvent {
+                position:gpui::point(gpui::px(x as f32),gpui::px(y as f32)),
+                delta:gpui::ScrollDelta::Pixels(gpui::point(gpui::px(delta_x as f32),gpui::px(delta_y as f32))),
+                modifiers,touch_phase:phase,
+            }),cx);
+        });
+        #[cfg(not(any(target_os="macos",target_os="windows",target_os="linux",target_os="freebsd")))]
+        {let _=(x,y,delta_x,delta_y,phase,modifiers);Err(Error::from_reason("Phase injection is not supported on this platform"))}
+    }
+    /// Koko: a trackpad pinch at a window point (`delta` 0.1 magnifies 10 %), for the on-screen checks.
+    #[napi]
+    pub fn simulate_pinch(&self, x:f64, y:f64, delta:f64, phase:String, modifiers:Option<String>) -> Result<()> {
+        let phase=crate::automation::parse_scroll_phase(&phase).ok_or_else(||Error::from_reason("Unknown native pinch phase"))?;
+        let modifiers=crate::automation::parse_modifiers(modifiers.as_deref());
+        #[cfg(any(target_os="macos",target_os="windows",target_os="linux",target_os="freebsd"))]
+        return update_window_without_view(move |window,cx| {
+            window.dispatch_event(gpui::PlatformInput::Pinch(gpui::PinchEvent {
+                position:gpui::point(gpui::px(x as f32),gpui::px(y as f32)),
+                delta:delta as f32,
+                modifiers,phase,
+            }),cx);
+        });
+        #[cfg(not(any(target_os="macos",target_os="windows",target_os="linux",target_os="freebsd")))]
+        {let _=(x,y,delta,phase,modifiers);Err(Error::from_reason("Pinch injection is not supported on this platform"))}
+    }
+    #[napi]
+    pub fn set_window_background(&self, mode: String) -> Result<()> {
+        let appearance = crate::window_platform::background(&mode)?;
+        return update_window_without_view_detached(move |window, _cx| window.set_background_appearance(appearance));
+    }
+
+    /// The system title-bar double-click action (zoom, minimize or nothing, per System Settings).
+    #[napi]
+    pub fn titlebar_double_click(&self) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        return update_window_without_view(|window, _cx| window.titlebar_double_click());
+        #[cfg(not(target_os = "macos"))]
+        Err(Error::from_reason("Title-bar actions are currently macOS-only"))
+    }
+
+    /// Put an image on the system pasteboard (`mediaType` such as `image/png`).
+    #[napi]
+    pub fn write_clipboard_image(&self, data: Buffer, media_type: String) -> Result<()> {
+        let item = crate::window_platform::clipboard_image(&data, &media_type)?;
+        update_window_without_view(move |_window, cx| cx.write_to_clipboard(item))
+    }
+
+    /// Open the platform save panel in `directory`. Resolves to `[path]`, or null when cancelled.
+    #[napi(ts_return_type = "Promise<Array<string> | null>")]
+    pub fn prompt_for_new_path<'env>(&self, env: &'env Env, directory: String, suggested_name: Option<String>) -> Result<Object<'env>> {
+        let (deferred, promise): (PathPromptDeferred, Object<'env>) = env.create_deferred()?;
+        #[cfg(target_os = "macos")]
+        {
+            let prompt = GPUI_APP.with(|app| {
+                let app = app.borrow();
+                let app = app.as_ref().ok_or_else(|| Error::from_reason("GPUI application is not initialized"))?;
+                Ok(app.update(|cx| (cx.background_executor().clone(), cx.prompt_for_new_path(std::path::Path::new(&directory), suggested_name.as_deref()))))
+            });
+            match prompt {
+                Ok((executor, receiver)) => executor
+                    .spawn(async move {
+                        let result = receiver
+                            .await
+                            .map_err(|_| Error::from_reason("The save panel closed without a result"))
+                            .and_then(|result| path_prompt_result(result.map(|path| path.map(|path| vec![path]))));
+                        match result {
+                            Ok(paths) => deferred.resolve(Box::new(move |_env| Ok(paths))),
+                            Err(error) => deferred.reject(error),
+                        }
+                    })
+                    .detach(),
+                Err(error) => deferred.reject(error),
+            }
+        }
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
+        run_on_ui_thread(move |_window, cx| {
+            let executor = cx.background_executor().clone();
+            let receiver = cx.update(|cx| cx.prompt_for_new_path(std::path::Path::new(&directory), suggested_name.as_deref()));
+            executor
+                .spawn(async move {
+                    let result = receiver
+                        .await
+                        .map_err(|_| Error::from_reason("The save panel closed without a result"))
+                        .and_then(|result| path_prompt_result(result.map(|path| path.map(|path| vec![path]))));
+                    match result {
+                        Ok(paths) => deferred.resolve(Box::new(move |_env| Ok(paths))),
+                        Err(error) => deferred.reject(error),
+                    }
+                })
+                .detach();
+            Ok(())
+        })?;
+
+        Ok(promise)
+    }
+
+    #[napi]
+    pub fn rich_editor_command(&self, element_id: f64, command: serde_json::Value) -> Result<serde_json::Value> {
+        let id = to_element_id(element_id)?;
+        return update_window_without_view(move |window, cx| crate::rich_editor::command(id, command, window, cx))?;
+    }
+
+    #[napi]
+    pub fn set_rich_editor_image(&self, src: String, bytes: Buffer) -> Result<()> {
+        let bytes = bytes.to_vec();
+        return update_window_without_view(move |window, cx| {
+            let result = crate::rich_editor::set_image(src, bytes, cx);
+            crate::rich_editor::trim_images(window, cx);
+            result
+        })?;
+    }
+
+    #[napi]
+    pub fn create_markdown_document(&self, options: serde_json::Value) -> Result<napi::bindgen_prelude::AsyncTask<crate::markdown_document::ParseTask>> {
+        let registry = self.markdown_documents()?;
+        Ok(napi::bindgen_prelude::AsyncTask::new(crate::markdown_document::Registry::prepare(registry, None, options)?))
+    }
+    #[napi]
+    pub fn update_markdown_document(&self, id: String, options: serde_json::Value) -> Result<napi::bindgen_prelude::AsyncTask<crate::markdown_document::ParseTask>> {
+        let registry = self.markdown_documents()?;
+        Ok(napi::bindgen_prelude::AsyncTask::new(crate::markdown_document::Registry::prepare(registry, Some(id), options)?))
+    }
+    #[napi]
+    pub fn release_markdown_document(&self, id: String) -> Result<()> {
+        // On the registry itself, like create and update: queued to the UI thread, a release could land after a
+        // create sent later and leave its bytes counted against the budget.
+        let registry = self.markdown_documents()?;
+        registry.lock().unwrap().release(&id);
+        crate::large_alloc::code_small_request();
+        Ok(())
+    }
+    #[napi]
+    pub fn get_markdown_document_text(&self, id: String, revision: u32) -> Result<String> {
+        self.markdown_documents()?.lock().unwrap().source(&id, revision)
+    }
+    #[napi]
+    pub fn get_markdown_document_layout(&self, id: String, revision: u32) -> Result<serde_json::Value> {
+        self.markdown_documents()?.lock().unwrap().layout(&id, revision)
+    }
+    #[napi]
+    pub fn get_markdown_document_stats(&self) -> Result<serde_json::Value> {
+        Ok(self.markdown_documents()?.lock().unwrap().stats())
+    }
+    #[napi]
+    pub fn has_rich_editor_image(&self, src: String) -> Result<bool> {
+        return update_window_without_view(move |_, _| Ok(crate::rich_editor::has_image(&src)))?;
+    }
+
+    #[napi]
+    pub fn get_memory_stats(&self) -> Result<serde_json::Value> {
+        return update_window_without_view(move |window, cx| Ok(serde_json::json!({
+            "images":crate::custom_elements::img::image_memory_stats(cx),
+            "editorImages":crate::rich_editor::image_memory_stats(),
+            "largeAllocations":crate::large_alloc::memory_stats(),
+            "smallAllocator":crate::large_alloc::code_small_stats(),
+            "tickPool":crate::idle_memory::tick_pool_stats(),
+            "syntaxCache": ({
+                let cache = crate::syntax::cache::stats();
+                serde_json::json!({"documents":cache.documents,"retainedBytes":cache.retained_bytes,"hits":cache.hits,"misses":cache.misses})
+            }),
+            "dispatchFrames":window.dispatch_memory_stats(),
+            "textLayouts":window.text_layout_memory_stats(),
+            "textLayoutCapacities":window.text_layout_capacity_stats(),
+            "appElementArenaBytes":cx.element_arena_memory_bytes(),
+            "metalGauges":gpui::memory_debug_stats(),
+            "elementArenaBytes":window.element_arena_memory_bytes(),
+            "layoutNodeHighWater":window.layout_memory_peak_nodes(),
+        })))?;
+    }
+
+    #[napi]
+    pub fn set_window_state_callback(&self, callback: Option<ThreadsafeFunction<serde_json::Value>>) {
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
+        if let Err(error) = update_window(move |_view, window, cx| crate::idle_memory::observe_window_state(callback, window, cx)) {
+            eprintln!("[gpuix] window-state observer: {error}");
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "freebsd")))]
+        crate::idle_memory::set_window_state_callback(callback);
+    }
+    #[napi]
+    pub fn acknowledge_window_state(&self) { crate::idle_memory::acknowledge_window_state(); }
+    /// Koko, macOS: what the frame watchdog saw since launch (`gpui_macos`
+    /// window.rs): visible windows found without frames (`stalls`), the ones
+    /// it repaired, the last stall in words, and Metal draws that got no
+    /// drawable (`droppedFrames`), waited over 100 ms for one, and the longest
+    /// wait; drawable starvation episodes (the compositor held every drawable)
+    /// begun and ended, the draws skipped instead of blocking, the layer kicks,
+    /// and the last episode in words. A stall, a first dropped drawable and a
+    /// starvation beginning or ending send a window-state event. Null elsewhere.
+    #[napi]
+    pub fn get_frame_watchdog(&self) -> serde_json::Value {
+        #[cfg(target_os = "macos")]
+        {
+            let report = gpui_macos::frame_watchdog_report();
+            return serde_json::json!({
+                "frames": report.frames,
+                "stalls": report.stalls,
+                "repairs": report.repairs,
+                "lastStall": report.last_stall,
+                "droppedFrames": report.dropped_frames,
+                "representedFrames": report.represented_frames,
+                "slowDrawables": report.slow_drawables,
+                "maxDrawableWaitMs": report.max_drawable_wait_us as f64 / 1000.0,
+                "drawableStarvations": report.drawable_starvations,
+                "drawableRecoveries": report.drawable_recoveries,
+                "starvedSkips": report.starved_skips,
+                "drawableKicks": report.drawable_kicks,
+                "lastStarvation": report.last_starvation,
+            });
+        }
+        #[cfg(not(target_os = "macos"))]
+        serde_json::Value::Null
+    }
+    /// Release what this window's next frame can rebuild (path target, cached
+    /// instance buffers, backdrop scratch, passive region target; with
+    /// `{ queue: true }` also the command queue) and collect the private
+    /// small-allocation heap at the next frame boundary.
+    #[napi]
+    pub fn release_idle_memory(&self, options: Option<serde_json::Value>) -> Result<serde_json::Value> {
+        let recreate_queue = options.as_ref().and_then(|o| o.get("queue")).and_then(serde_json::Value::as_bool).unwrap_or(false);
+        let gpu_bytes = update_window(move |_, window, _| window.release_idle_gpu_memory(recreate_queue))?;
+        crate::large_alloc::code_small_request();
+        Ok(serde_json::json!({ "gpuBytes": gpu_bytes }))
+    }
     #[napi]
     pub fn zoom_window(&self) -> Result<()> {
         #[cfg(target_os = "macos")]
@@ -2240,7 +3439,7 @@ impl GpuixRenderer {
         }
     }
 
-    /// The logical scroll anchor of a `<virtual-list>`:
+    /// The logical scroll anchor of a `<virtual-list>` or scrolling `<diff>`:
     /// `[itemIndex, offsetInItemPx, viewportHeightPx]`, or null for anything
     /// else. `itemIndex == item count` is gpui's at-end sentinel.
     ///
@@ -2467,6 +3666,34 @@ impl GpuixRenderer {
         Err(Error::from_reason("Unsupported operating system"))
     }
 
+    /// The family `.SystemUIFont` (and text with no `fontFamily`) uses; `null` restores the
+    /// platform's UI font. Koko sets a variable face off macOS, so the kit's weights land on
+    /// its `wght` axis. Call it before the first layout, like `registerFont`.
+    #[napi]
+    pub fn set_system_ui_font(&self, family: Option<String>) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            return update_window(move |view, window, cx| {
+                view.set_system_ui_font(family, window, cx)
+            });
+        }
+
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
+        {
+            let (response, receiver) = sync_channel(1);
+            self.send_ui_command(UiCommand::SetSystemUiFont { family, response })?;
+            return recv_ui_response(receiver, "the system UI font");
+        }
+
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "windows",
+            target_os = "linux",
+            target_os = "freebsd"
+        )))]
+        Err(Error::from_reason("Unsupported operating system"))
+    }
+
     #[napi]
     pub fn get_automation_tree(&self) -> Result<String> {
         self.request_invalidate()?;
@@ -2508,6 +3735,10 @@ impl GpuixRenderer {
 
     #[napi]
     pub fn get_painted_text(&self) -> Vec<String> {
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
+        if let Ok(text) = run_on_ui_thread(|_, _| Ok(crate::text::painted_text())) {
+            return text;
+        }
         crate::text::painted_text()
     }
 
@@ -2517,6 +3748,10 @@ impl GpuixRenderer {
     /// assert on `highlight` without a screenshot.
     #[napi]
     pub fn get_painted_highlights(&self) -> Vec<crate::element_tree::HighlightMatch> {
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
+        if let Ok(highlights) = run_on_ui_thread(|_, _| Ok(crate::text::painted_highlights())) {
+            return highlights.into_iter().map(Into::into).collect();
+        }
         crate::text::painted_highlights()
             .into_iter()
             .map(Into::into)
@@ -2792,7 +4027,8 @@ impl GpuixRenderer {
     #[napi]
     pub fn clock_pause(&self) -> Result<f64> {
         #[cfg(target_os = "macos")]
-        return update_window(move |view, _window, cx| {
+        return update_window(move |view, window, cx| {
+            window.koko_set_test_clock_paused(true);
             let now_ms = view.clock.pause();
             cx.notify();
             now_ms
@@ -2813,7 +4049,8 @@ impl GpuixRenderer {
     #[napi]
     pub fn clock_set(&self, now_ms: f64) -> Result<f64> {
         #[cfg(target_os = "macos")]
-        return update_window(move |view, _window, cx| {
+        return update_window(move |view, window, cx| {
+            window.koko_set_test_clock_paused(true);
             let now_ms = view.clock.set_ms(now_ms);
             cx.notify();
             now_ms
@@ -2837,7 +4074,8 @@ impl GpuixRenderer {
     #[napi]
     pub fn clock_fast_forward(&self, delta_ms: f64) -> Result<f64> {
         #[cfg(target_os = "macos")]
-        return update_window(move |view, _window, cx| {
+        return update_window(move |view, window, cx| {
+            window.koko_set_test_clock_paused(true);
             let now_ms = view.clock.fast_forward_ms(delta_ms);
             cx.notify();
             now_ms
@@ -2861,7 +4099,8 @@ impl GpuixRenderer {
     #[napi]
     pub fn clock_resume(&self) -> Result<f64> {
         #[cfg(target_os = "macos")]
-        return update_window(move |view, _window, cx| {
+        return update_window(move |view, window, cx| {
+            window.koko_set_test_clock_paused(false);
             let now_ms = view.clock.resume();
             cx.notify();
             now_ms
@@ -2879,13 +4118,19 @@ impl GpuixRenderer {
         Err(Error::from_reason("Unsupported operating system"))
     }
 
+    /// Koko: `asDrawn` (default false) saves the scene as last drawn instead
+    /// of refreshing first, which would rebuild every cached island: the
+    /// platform checks use it to see a stale island. Windows and macOS only.
     #[napi]
-    pub fn capture_screenshot(&self, path: String) -> Result<()> {
+    pub fn capture_screenshot(&self, path: String, as_drawn: Option<bool>) -> Result<()> {
+        let as_drawn = as_drawn.unwrap_or(false);
         #[cfg(all(target_os = "macos", feature = "test-support"))]
         {
-            let image = update_window(move |_view, window, cx| {
-                cx.notify();
-                window.refresh();
+            let image = update_window_without_view(move |window, cx| {
+                if !as_drawn {
+                    window.refresh();
+                }
+                window.koko_prepare_image_snapshot(cx);
                 window.render_to_image()
             })?
             .map_err(|e| Error::from_reason(format!("Screenshot capture failed: {}", e)))?;
@@ -2895,21 +4140,21 @@ impl GpuixRenderer {
             Ok(())
         }
 
-        #[cfg(all(target_os = "windows", feature = "test-support"))]
+        #[cfg(all(any(target_os = "windows", target_os = "linux", target_os = "freebsd"), feature = "test-support"))]
         {
             let (response, receiver) = sync_channel(1);
-            self.send_ui_command(UiCommand::CaptureScreenshot { path, response })?;
+            self.send_ui_command(UiCommand::CaptureScreenshot { path, as_drawn, response })?;
             return recv_ui_response(receiver, "screenshot capture")?.map_err(Error::from_reason);
         }
 
         #[cfg(not(all(
             feature = "test-support",
-            any(target_os = "macos", target_os = "windows")
+            any(target_os = "macos", target_os = "windows", target_os = "linux", target_os = "freebsd")
         )))]
         {
-            let _ = path;
+            let _ = (path, as_drawn);
             Err(Error::from_reason(
-                "captureScreenshot needs a test-support build on macOS or Windows",
+                "captureScreenshot needs a test-support build on macOS, Windows or Linux",
             ))
         }
     }
@@ -3670,11 +4915,18 @@ pub(crate) struct GpuixView {
     /// Handles persist across renders so GPUI maintains scroll offset state.
     pub(crate) scroll_handles: HashMap<u64, gpui::ScrollHandle>,
     /// Native animation clocks keyed by retained element ID.
+    motion_sync: MotionFrameSync,
     pub(crate) motion_states: HashMap<u64, crate::motion::MotionState>,
     /// Live text selection, shared with the paint closures and the napi methods.
     pub(crate) selection: SharedSelection,
     /// Persistent measurement and scroll state for React-backed virtual lists.
-    virtual_lists: HashMap<u64, VirtualListEntry>,
+    pub(crate) virtual_lists: HashMap<u64, VirtualListEntry>,
+    /// Koko patch: cached islands (`cache_island.rs`).
+    pub(crate) islands: crate::cache_island::Islands,
+    pub(crate) layout_observers: crate::layout_observer::Shared,
+    frame_clock: crate::frame_clock::Shared,
+    syntax_documents: crate::syntax_document::Shared,
+    markdown_documents: crate::markdown_document::Shared,
     /// Latest pointer sample and list during selection edge scrolling.
     selection_drag_position: Option<gpui::Point<gpui::Pixels>>,
     selection_scroll_list: Option<u64>,
@@ -3683,10 +4935,10 @@ pub(crate) struct GpuixView {
     pub(crate) clock: crate::automation::AutomationClock,
     /// Resolved `highlight` state, keyed by the element that declared it.
     /// Empty in every app that does not use search.
-    highlights: HashMap<u64, HighlightCacheEntry>,
+    pub(crate) highlights: HashMap<u64, HighlightCacheEntry>,
     /// What `onLayout` and `onScrollChange` last reported, for the elements that
     /// have the listener. Shared with the paint closures that compare against it.
-    paint_reports: SharedPaintReports,
+    pub(crate) paint_reports: SharedPaintReports,
 }
 
 #[derive(Default)]
@@ -3712,7 +4964,7 @@ pub(crate) type SharedPaintReports = Rc<RefCell<PaintReports>>;
 /// `highlight_cache_tests` at the bottom of this file compares `Arc` identity
 /// and fails if either level regresses. A timing budget does not catch it: on
 /// the 1000-turn chat the broken version is 2.7ms against 1.9ms.
-struct HighlightCacheEntry {
+pub(crate) struct HighlightCacheEntry {
     revision: u64,
     groups: Arc<crate::text::GroupList>,
     matcher_hash: u64,
@@ -3741,6 +4993,8 @@ fn emit_motion_settled(
         });
     }
 }
+
+include!("motion_frame.rs");
 
 fn sync_motion_states(
     tree: &crate::retained_tree::RetainedTree,
@@ -3784,7 +5038,7 @@ fn sync_motion_states(
     (active, settled)
 }
 
-fn emit_highlight_events(callback: &Option<EventCallback>, events: &[(u64, usize)]) {
+pub(crate) fn emit_highlight_events(callback: &Option<EventCallback>, events: &[(u64, usize)]) {
     for &(id, total) in events {
         emit_event_full(callback, id, "highlight", |payload| {
             payload.match_count = Some(total as f64);
@@ -3810,6 +5064,18 @@ pub(crate) fn emit_key_event(
     keystroke: &gpui::Keystroke,
     is_held: Option<bool>,
 ) {
+    emit_key_event_with_selection(callback, element_id, event_type, keystroke, is_held, None);
+}
+
+/// `emit_key_event` for an input, with its selection as of the key (#215).
+pub(crate) fn emit_key_event_with_selection(
+    callback: &Option<EventCallback>,
+    element_id: u64,
+    event_type: &str,
+    keystroke: &gpui::Keystroke,
+    is_held: Option<bool>,
+    selection: Option<crate::element_tree::InputSelectionPayload>,
+) {
     let keystroke_id = KEYSTROKE_ID.with(|id| id.get());
     emit_event_full(callback, element_id, event_type, |payload| {
         payload.key = Some(keystroke.key.clone());
@@ -3817,6 +5083,7 @@ pub(crate) fn emit_key_event(
         payload.is_held = is_held;
         payload.modifiers = Some(keystroke.modifiers.into());
         payload.keystroke_id = Some(keystroke_id as f64);
+        payload.selection = selection;
     });
 }
 
@@ -3978,9 +5245,15 @@ impl GpuixView {
             focus_subscriptions: HashMap::new(),
             custom_registry: CustomElementRegistry::with_defaults(),
             scroll_handles: HashMap::new(),
+            motion_sync: Default::default(),
             motion_states: HashMap::new(),
             selection,
             virtual_lists: HashMap::new(),
+            islands: Default::default(),
+            layout_observers: Default::default(),
+            frame_clock: Default::default(),
+            syntax_documents: Default::default(),
+            markdown_documents: Default::default(),
             selection_drag_position: None,
             selection_scroll_list: None,
             selection_scroll_task: None,
@@ -4064,6 +5337,18 @@ impl GpuixView {
         cx.notify();
         window.refresh();
         Ok(())
+    }
+
+    pub(crate) fn set_system_ui_font(
+        &mut self,
+        family: Option<String>,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        cx.text_system()
+            .set_system_ui_font(family.map(gpui::SharedString::from));
+        cx.notify();
+        window.refresh();
     }
 
     pub(crate) fn scroll_element_into_view(&self, id: u64) -> bool {
@@ -4150,8 +5435,7 @@ impl GpuixView {
             entry.seen_rows.insert(expected_child_id);
             (entry.child_at(index) == Some(expected_child_id))
                 .then(|| {
-                    index
-                        .checked_sub(entry.window_start)
+                    entry.child_offset(index)
                         .and_then(|offset| entry.row_focus_handles.get(offset).cloned())
                 })
                 .flatten()
@@ -4160,15 +5444,9 @@ impl GpuixView {
 
         let tree_arc = self.tree.clone();
         let tree = tree_arc.lock().unwrap();
-        let window_start = self
-            .virtual_lists
-            .get(&list_id)
-            .map(|entry| entry.window_start)
-            .unwrap_or(0);
+        let row_offset = self.virtual_lists.get(&list_id).and_then(|entry| entry.child_offset(index));
         let child_matches = tree.elements.get(&list_id).and_then(|list| {
-            index
-                .checked_sub(window_start)
-                .and_then(|offset| list.children.get(offset))
+            row_offset.and_then(|offset|list.children.get(offset))
         }) == Some(&expected_child_id);
         if !child_matches {
             let height = self
@@ -4178,11 +5456,12 @@ impl GpuixView {
                 .unwrap_or(1.0);
             return unmounted_virtual_row(height);
         }
+        self.sync_focus_handles_before_build(&tree, window, cx);
 
         let callback = self.event_callback.clone();
         let now = self.clock.now();
         let (motion_active, motion_settled) =
-            sync_motion_states(&tree, &mut self.motion_states, now);
+            sync_motion_frame(&tree, &mut self.motion_states, &mut self.motion_sync, window, now);
         let mut highlight_events = Vec::new();
 
         // Re-resolve against the tree as it is NOW. gpui calls this during
@@ -4225,6 +5504,9 @@ impl GpuixView {
             paint_reports: &self.paint_reports,
             highlight_events: &mut highlight_events,
             keyboard_focus,
+            island_root: None,
+            in_virtual_row: true,
+            islands: &mut self.islands,
         };
         let child = build_element(expected_child_id, &mut build_ctx, window, cx);
         emit_highlight_events(&callback, &highlight_events);
@@ -4233,7 +5515,7 @@ impl GpuixView {
             window.request_animation_frame();
         }
         let Some(focus_handle) = row_focus_handle else {
-            return child;
+            return gpui::div().w_full().child(child).into_any_element();
         };
         gpui::div()
             .id(gpui::SharedString::from(format!(
@@ -4253,7 +5535,11 @@ impl GpuixView {
         offset_in_item: f32,
     ) -> bool {
         if !self.virtual_lists.contains_key(&id) {
-            return false;
+            if self.custom_registry.virtual_list_state(id).is_none() {
+                return false;
+            }
+            queue_virtual_list_scroll(id, index, offset_in_item);
+            return true;
         }
         queue_virtual_list_scroll(id, index, offset_in_item);
         emit_event_full(&self.event_callback, id, "visibleRange", |payload| {
@@ -4270,7 +5556,7 @@ impl GpuixView {
     /// list resting at its very end); the viewport height is what lets a
     /// caller convert that into a position relative to the trailing rows.
     pub(crate) fn virtual_list_scroll_top(&self, id: u64) -> Option<[f64; 3]> {
-        let state = &self.virtual_lists.get(&id)?.state;
+        let state = self.list_state(id)?;
         let top = state.logical_scroll_top();
         Some([
             top.item_ix as f64,
@@ -4280,21 +5566,16 @@ impl GpuixView {
     }
 
     pub(crate) fn set_virtual_list_offset(&self, id: u64, x: f32, y: f32) -> bool {
-        let Some(entry) = self.virtual_lists.get(&id) else {
+        let Some(state) = self.list_state(id) else {
             return false;
         };
-        entry
-            .state
+        state
             .set_offset_from_scrollbar(gpui::point(gpui::px(x), gpui::px(y)));
         true
     }
 
     pub(crate) fn virtual_list_offset(&self, id: u64) -> Option<[f64; 2]> {
-        let offset = self
-            .virtual_lists
-            .get(&id)?
-            .state
-            .scroll_px_offset_for_scrollbar();
+        let offset = self.list_state(id)?.scroll_px_offset_for_scrollbar();
         Some([
             f64::from(f32::from(offset.x)),
             f64::from(f32::from(offset.y)),
@@ -4323,7 +5604,32 @@ impl GpuixView {
         let Some((list_id, index)) = location else {
             return false;
         };
-        self.scroll_virtual_list_to_item(list_id, index, 0.0)
+        // Koko: like `scrollIntoView({ block: "nearest" })` (`focus_reveal.rs`).
+        // A fully visible row leaves the list where it is; any other row moves it
+        // only as far as the nearest edge. Before, every focus put the row at the
+        // top, so a click on a visible row jumped the list between mouse-down
+        // (which focuses) and mouse-up.
+        let Some(state) = self.list_state(list_id) else {
+            return self.scroll_virtual_list_to_item(list_id, index, 0.0);
+        };
+        let top = if index < state.logical_scroll_top().item_ix {
+            Some(0.0)
+        } else if let Some(item) = state.bounds_for_item(index) {
+            let view = state.viewport_bounds();
+            crate::focus_reveal::nearest_item_top(
+                f32::from(item.top()),
+                f32::from(item.bottom()),
+                f32::from(view.top()),
+                f32::from(view.bottom()),
+            )
+        } else {
+            // Not measured yet: the top, as before.
+            Some(0.0)
+        };
+        match top {
+            None => true,
+            Some(top) => self.scroll_virtual_list_to_item(list_id, index, -top),
+        }
     }
 }
 
@@ -4338,7 +5644,7 @@ pub(crate) struct BuildCtx<'a> {
     pub focus_handles: &'a HashMap<u64, gpui::FocusHandle>,
     pub scroll_handles: &'a mut HashMap<u64, gpui::ScrollHandle>,
     pub custom_registry: &'a mut CustomElementRegistry,
-    virtual_lists: &'a mut HashMap<u64, VirtualListEntry>,
+    pub(crate) virtual_lists: &'a mut HashMap<u64, VirtualListEntry>,
     pub motion_states: &'a mut HashMap<u64, crate::motion::MotionState>,
     pub now: web_time::Instant,
     pub selection: SharedSelection,
@@ -4347,16 +5653,21 @@ pub(crate) struct BuildCtx<'a> {
     /// their own theme from their `theme` prop.
     pub inherited: Inherited,
     /// Persistent `highlight` caches, keyed by the declaring element.
-    highlights: &'a mut HashMap<u64, HighlightCacheEntry>,
-    paint_reports: &'a SharedPaintReports,
+    pub(crate) highlights: &'a mut HashMap<u64, HighlightCacheEntry>,
+    pub(crate) paint_reports: &'a SharedPaintReports,
     /// `onHighlight` payloads queued during the build.
     ///
     /// Never emitted inline: a handler that calls `setState` repaints, which
     /// would re-enter the build and emit again. They are flushed once the root
     /// build has returned.
-    highlight_events: &'a mut Vec<(u64, usize)>,
+    pub(crate) highlight_events: &'a mut Vec<(u64, usize)>,
     /// See `GpuixView::keyboard_focus_path`.
     pub keyboard_focus: Option<Arc<[u64]>>,
+    /// Koko patch: the island this build renders, if any.
+    pub(crate) island_root: Option<u64>,
+    /// Koko patch: building a `<virtual-list>` row (diagnostic inline override).
+    pub(crate) in_virtual_row: bool,
+    pub(crate) islands: &'a mut crate::cache_island::Islands,
 }
 
 /// Style properties that cascade into descendants.
@@ -4524,7 +5835,10 @@ impl VirtualListConfig {
     }
 }
 
-struct VirtualListEntry {
+include!("sparse_list.rs");
+
+pub(crate) struct VirtualListEntry {
+    sparse: SparseList,
     state: gpui::ListState,
     config: VirtualListConfig,
     window_start: usize,
@@ -4558,6 +5872,7 @@ impl VirtualListEntry {
             }
         }
         Self {
+            sparse: Default::default(),
             state,
             config,
             window_start,
@@ -4569,12 +5884,14 @@ impl VirtualListEntry {
     }
 
     fn child_at(&self, logical_index: usize) -> Option<u64> {
+        if self.sparse.active { return self.sparse.children.get(&logical_index).copied(); }
         logical_index
             .checked_sub(self.window_start)
             .and_then(|offset| self.child_ids.get(offset).copied())
     }
 
     fn logical_index_of(&self, child_id: u64) -> Option<usize> {
+        if self.sparse.active { return self.sparse.children.iter().find_map(|(ix,id)| (*id == child_id).then_some(*ix)); }
         self.child_ids
             .iter()
             .position(|id| *id == child_id)
@@ -4942,7 +6259,7 @@ impl GpuixView {
     /// input too, and dimming the window while someone types is noise. A mouse
     /// move or a focus change refreshes the window, so it is recomputed each
     /// frame.
-    fn keyboard_focus_path(
+    pub(crate) fn keyboard_focus_path(
         &self,
         tree: &RetainedTree,
         window: &gpui::Window,
@@ -4957,7 +6274,7 @@ impl GpuixView {
             .iter()
             .find(|(_, handle)| handle.id() == focused)?;
         let element = tree.elements.get(&id)?;
-        if matches!(element.element_type.as_str(), "input" | "textarea") {
+        if matches!(element.element_type.as_str(), "input" | "textarea" | "rich-editor") {
             return None;
         }
         let path: Vec<u64> = std::iter::successors(Some(id), |id| {
@@ -4965,6 +6282,27 @@ impl GpuixView {
         })
         .collect();
         Some(path.into())
+    }
+
+    /// Koko (#218): a cached island or a virtual-list row can build in a frame
+    /// where the root view does not render, so `render`'s sync has not run for
+    /// elements that arrived since. An input that renders there first took a
+    /// private focus handle of its own: autoFocus and `focusElement` then focused
+    /// the renderer's handle, which nothing tracks, and every key went to the
+    /// window root (the model picker's search, reopened, ignored typing). Create
+    /// the missing handles (and run their autoFocus) before building, as `render`
+    /// does. Nothing to do, and no work beyond the lookups, when none is missing.
+    pub(crate) fn sync_focus_handles_before_build(
+        &mut self,
+        tree: &RetainedTree,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        if tree.focusable_ids.iter().all(|id| self.focus_handles.contains_key(id)) {
+            return;
+        }
+        let callback = self.event_callback.clone();
+        self.sync_focus_handles(tree, &callback, window, cx);
     }
 
     fn sync_focus_handles(
@@ -4985,12 +6323,17 @@ impl GpuixView {
         // the rest of the tree is orders of magnitude larger.
         //
         // Create handles for elements that need focus but don't have one yet.
+        // Koko: when an element and one inside it both mount with autoFocus in
+        // the same pass (a dialog card and its search field), the inner one
+        // keeps focus. Ids ascend here and children are created before their
+        // parents, so without this the card took it and typing went nowhere.
+        let mut auto_focused: Option<u64> = None;
         for &id in &tree.focusable_ids {
             let Some(element) = tree.elements.get(&id) else {
                 continue;
             };
             let tab_index = element.tab_index().or_else(|| {
-                matches!(element.element_type.as_str(), "input" | "textarea").then_some(0)
+                matches!(element.element_type.as_str(), "input" | "textarea" | "rich-editor").then_some(0)
             });
 
             if !self.focus_handles.contains_key(&id) {
@@ -5000,8 +6343,13 @@ impl GpuixView {
                 };
                 // Focus once, at creation. Re-focusing every frame would
                 // steal focus back from whatever the user clicked next.
-                if element.auto_focus {
+                let contains_focused = auto_focused.is_some_and(|inner| {
+                    std::iter::successors(tree.elements.get(&inner).and_then(|e| e.parent), |p| tree.elements.get(p).and_then(|e| e.parent))
+                        .any(|ancestor| ancestor == id)
+                });
+                if element.auto_focus && !contains_focused {
                     handle.focus(window, cx);
+                    auto_focused = Some(id);
                 }
                 self.focus_handles.insert(id, handle);
             } else if let (Some(handle), Some(index)) =
@@ -5082,6 +6430,16 @@ impl PendingFocus {
     }
 }
 
+impl Drop for GpuixView {
+    fn drop(&mut self) {
+        for id in self.observed_scrolls().into_keys() {
+            sync_custom_list_state(id, None);
+        }
+        self.syntax_documents.lock().unwrap().close();
+        self.markdown_documents.lock().unwrap().close();
+        self.layout_observers.borrow_mut().close();
+    }
+}
 impl gpui::Render for GpuixView {
     fn render(
         &mut self,
@@ -5090,7 +6448,19 @@ impl gpui::Render for GpuixView {
     ) -> impl gpui::IntoElement {
         use gpui::IntoElement;
 
+        crate::syntax_document::activate(&self.syntax_documents);
+        crate::markdown_document::activate(&self.markdown_documents);
         window.set_window_title(&self.window_title);
+        let scroll_targets: Vec<u64> = self.tree.lock().unwrap().elements.iter()
+            .filter_map(|(id,element)| if element.element_type != "virtual-list" && element.element_type != "diff" {None} else {element.custom_props().get("cacheLayout").and_then(|v|v.as_bool()).unwrap_or(false).then_some(*id)}).collect();
+        window.set_scroll_input_target(move |position| {
+            let x=f64::from(f32::from(position.x));let y=f64::from(f32::from(position.y));
+            scroll_targets.iter().find_map(|id| {
+                let b=crate::automation::get_bounds(*id)?;
+                let [cx,cy,cw,ch]=b.clip.unwrap_or([b.x,b.y,b.width,b.height]);
+                (x>=b.x.max(cx)&&y>=b.y.max(cy)&&x<(b.x+b.width).min(cx+cw)&&y<(b.y+b.height).min(cy+ch)).then_some(*id)
+            })
+        });
 
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         if let Some(id) = PENDING_FOCUS_ELEMENT.with(|pending| pending.borrow_mut().take()) {
@@ -5109,13 +6479,21 @@ impl gpui::Render for GpuixView {
         self.custom_registry
             .prune_missing(|id| tree.elements.contains_key(&id), window);
 
+        // Complete the draw before evicting: a newly mounted lightbox/overscan
+        // row must acquire its lease before its old owner can be reclaimed.
+        cx.defer_in(window, |_, window, cx| {
+            crate::custom_elements::img::trim_image_memory(window, cx);
+            crate::rich_editor::trim_images(window, cx);
+        });
+
         // Clean up scroll handles for destroyed elements (IDs removed from tree).
         // Scrollability-based cleanup (element still exists but style changed
         // from scroll to non-scroll) is handled inside build_host_container().
         self.scroll_handles
             .retain(|id, _| tree.elements.contains_key(id));
         self.virtual_lists
-            .retain(|id, _| tree.elements.contains_key(id));
+            .retain(|id, _| tree.elements.get(id).is_some_and(|element| element.element_type == "virtual-list"));
+        self.islands.prune(&tree);
         // Pruned by listener, not existence: dropping `onLayout` and adding it
         // back reports the size again, like a fresh observer.
         {
@@ -5135,12 +6513,26 @@ impl gpui::Render for GpuixView {
                 });
             }
         }
+        crate::subtree_translation::sync(&tree,self.clock.now());
+        crate::subtree_translation::arm(self,window,cx);
+        crate::subtree_transform::sync(&tree,self.clock.now());
+        crate::subtree_transform::arm(self,window,cx);
+        if gpui::koko_motion_trace_enabled() { gpui::koko_motion_trace(format_args!("render")); }
+        crate::stroke_draw::arm(&self.clock);
+        crate::file_drag::sweep(window,cx);
         // Build the element tree. custom_registry, focus_handles, and scroll_handles
         // are different fields of self, so Rust allows borrowing all simultaneously.
         let theme = Theme::dark();
         let now = self.clock.now();
         let (motion_active, motion_settled) =
-            sync_motion_states(&tree, &mut self.motion_states, now);
+            sync_motion_frame(&tree, &mut self.motion_states, &mut self.motion_sync, window, now);
+        if gpui::koko_motion_trace_enabled() {
+            let mut line = String::new();
+            for (id, state) in &self.motion_states {
+                if let Some(opacity) = state.visible_style(now).and_then(|s| s.opacity) { line.push_str(&format!(" {id}:{opacity:.3}")); }
+            }
+            gpui::koko_motion_trace(format_args!("motion{line}"));
+        }
         // Pruned by DECLARATION, not existence: an element that drops its
         // `highlight` prop keeps living, and its cached group list holds a copy
         // of every string in its subtree.
@@ -5168,6 +6560,9 @@ impl gpui::Render for GpuixView {
                     paint_reports: &self.paint_reports,
                     highlight_events: &mut highlight_events,
                     keyboard_focus,
+                    island_root: None,
+                    in_virtual_row: false,
+                    islands: &mut self.islands,
                 };
                 build_element(root_id, &mut ctx, window, cx)
             }
@@ -5188,7 +6583,13 @@ impl gpui::Render for GpuixView {
             let drag_move_view = cx.weak_entity();
             let drag_end_view = drag_move_view.clone();
             let root = gpui::div().size_full();
+            #[cfg(target_os = "linux")]
+            let root = match window.window_decorations() {
+                gpui::Decorations::Client { tiling } if !tiling.top && !tiling.bottom && !tiling.left && !tiling.right => root.rounded(gpui::px(12.0)).overflow_hidden(),
+                _ => root,
+            };
             with_window_menu_actions(root)
+                .child(crate::key_intercept::listener(callback.clone()))
                 .child(window_key_events(
                     callback.clone(),
                     self.window_key_down,
@@ -5216,6 +6617,7 @@ impl gpui::Render for GpuixView {
                         });
                     },
                 ))
+                .child(crate::layout_observer::after_paint(self.layout_observers.clone(), self.tree.clone(), self.observed_scrolls()))
                 .child(crate::automation::bounds_frame_reset())
                 .child(result)
                 .into_any_element()
@@ -5233,14 +6635,12 @@ impl gpui::Render for GpuixView {
         VIRTUAL_LIST_STATES.with(|cell| {
             let mut states = cell.borrow_mut();
             states.clear();
-            for (&id, entry) in &self.virtual_lists {
-                states.insert(id, entry.state.clone());
-            }
+            states.extend(self.observed_scrolls());
         });
         // One-shot: a queued scroll for a list that did not build this frame
         // would otherwise fire on some later frame, against child indices that
         // no longer match what JS meant.
-        PENDING_VIRTUAL_LIST_SCROLLS.with(|cell| cell.borrow_mut().clear());
+        cx.defer(|_| PENDING_VIRTUAL_LIST_SCROLLS.with(|cell| cell.borrow_mut().clear()));
 
         if motion_active {
             window.request_animation_frame();
@@ -5266,6 +6666,13 @@ pub(crate) fn build_element(
     let Some(element) = tree.elements.get(&id) else {
         return gpui::Empty.into_any_element();
     };
+
+    // Koko patch: cached islands (`cache_island.rs`).
+    if crate::cache_island::is_island(element) {
+        if let Some(island) = crate::cache_island::island_element(id, element, ctx, window, cx) {
+            return crate::subtree_transform::apply(crate::subtree_translation::apply(island,id,ctx.tree,ctx.now),id,ctx.tree,ctx.now);
+        }
+    }
 
     let animated_style = if element.custom_props().contains_key("motion") {
         ctx.motion_states
@@ -5351,8 +6758,17 @@ pub(crate) fn build_element(
         }
     };
 
+    let built = if element.element_type == "anchored" { built } else { crate::backdrop::apply(built, element.custom_props().get("backdrop"), style.and_then(|s|s.opacity).unwrap_or(1.0) as f32, style) };
+    let built = crate::edge_fade::apply(built, element.custom_props().get("edgeFade"));
+    let built = crate::paint_replay::apply(built, element, style);
+    let built = crate::stroke_draw::apply(built, element);
+    let built = if ctx.island_root != Some(id) {crate::subtree_translation::apply(built,id,ctx.tree,ctx.now)} else {built};
+    let built = if ctx.island_root != Some(id) {crate::subtree_transform::apply(built,id,ctx.tree,ctx.now)} else {built};
     ctx.inherited = parent_inherited;
-    built
+    let translated = ctx.motion_states.get(&id).and_then(|state| state.visible_style(ctx.now));
+    if let Some(motion) = translated {
+        crate::translate::apply(built, motion.translate_x.unwrap_or(0.0), motion.translate_y.unwrap_or(0.0))
+    } else { built }
 }
 
 fn build_virtual_list(
@@ -5410,14 +6826,16 @@ fn build_virtual_list(
     };
     let list_state = match ctx.virtual_lists.entry(element.id) {
         std::collections::hash_map::Entry::Occupied(mut entry) => {
-            entry.get_mut().sync(
+            if element.custom_props().contains_key("sparseVersion") {
+                entry.get_mut().sync_sparse(element, config, child_ids.clone(), child_revisions.clone(), &focusable_rows, cx);
+            } else { entry.get_mut().sync(
                 config,
                 window_start,
                 child_ids.clone(),
                 child_revisions,
                 &focusable_rows,
                 cx,
-            );
+            ); }
             let entry = entry.into_mut();
             if let Some(row_id) = focused_row.filter(|row_id| !entry.seen_rows.contains(row_id)) {
                 if let Some(index) = entry.logical_index_of(row_id) {
@@ -5432,7 +6850,7 @@ fn build_virtual_list(
         std::collections::hash_map::Entry::Vacant(entry) => {
             let row_focus_handles = child_ids
                 .iter()
-                .map(|id| focusable_rows.contains(id).then(|| cx.focus_handle()))
+                .map(|id| (!element.custom_props().contains_key("sparseVersion") && focusable_rows.contains(id)).then(|| cx.focus_handle()))
                 .collect();
             let entry = entry.insert(VirtualListEntry::new(
                 config,
@@ -5441,6 +6859,7 @@ fn build_virtual_list(
                 child_revisions,
                 row_focus_handles,
             ));
+            if element.custom_props().contains_key("sparseVersion") { entry.sync_sparse(element, config, child_ids.clone(), entry.child_revisions.clone(), &focusable_rows, cx); }
             if let Some(row_id) = focused_row {
                 if let Some(index) = entry.logical_index_of(row_id) {
                     entry.state.scroll_to(gpui::ListOffset {
@@ -5477,15 +6896,18 @@ fn build_virtual_list(
     // Cloned, not copied: gpui runs this processor once per requested row, so
     // the captured value must survive every call.
     let inherited = ctx.inherited.clone();
+    let cache_layout = element.custom_props().get("cacheLayout").and_then(|v|v.as_bool()).unwrap_or(false);
     let render_item = cx.processor(move |view, index: usize, window, cx| {
         let Some(entry) = view.virtual_lists.get(&list_id) else {
             return unmounted_virtual_row(1.0);
         };
         let Some(child_id) = entry.child_at(index) else {
             // Empty measures as 0 and poisons ListState. Keep the estimate.
-            return unmounted_virtual_row(entry.config.estimated_item_height.unwrap_or(1.0));
+            return unmounted_virtual_row(entry.sparse.height(index, entry.config.estimated_item_height.unwrap_or(1.0)));
         };
-        view.build_virtual_child(list_id, index, child_id, inherited.clone(), window, cx)
+        let layout_revision = entry.sparse.revisions.get(&index).copied().or_else(||entry.child_revisions.get(index.saturating_sub(entry.window_start)).copied()).unwrap_or(0);
+        let row = view.build_virtual_child(list_id, index, child_id, inherited.clone(), window, cx);
+        if cache_layout { crate::scroll_layout::apply(row, [list_id, child_id, layout_revision]) } else { row }
     });
     let scroll_state = list_state.clone();
     let mut list = gpui::list(list_state, render_item)
@@ -5497,7 +6919,9 @@ fn build_virtual_list(
     if let Some(style) = element.style.as_deref() {
         list = apply_styles(list, style);
     }
-    let list = apply_accessibility(list, element.custom_props(), None).into_any_element();
+    let list = apply_accessibility(list, element.custom_props(), None);
+    let list = if cache_layout { crate::automation::track_own_bounds(list, element.id) } else { list };
+    let list = list.into_any_element();
     match element
         .style
         .as_deref()
@@ -5568,10 +6992,13 @@ pub(crate) fn build_host_container(
     // unique per renderer, and every `<div>` and `<text>` builds one of these on
     // every frame, so the string allocation was pure overhead. Custom elements
     // use `ElementId::Name`, which is a different variant and cannot collide.
-    let mut el = gpui::div().id(gpui::ElementId::Integer(element.id));
+    let mut el = gpui::div().id(gpui::ElementId::Integer(element.id)).hover_owner(cx.entity_id(), element.id);
 
     if let Some(style) = style {
         el = apply_interactive_styles(el, style);
+        if crate::hover_fade::fades(style) {
+            if let Some(transition) = crate::hover_fade::transition_for(element, ctx.tree) { el = el.color_transition(transition); }
+        }
 
         if crate::style::should_occlude(style) {
             // BlockMouse (occlude) stops the hit test, so the parent scroller
@@ -5588,7 +7015,7 @@ pub(crate) fn build_host_container(
             el = if style.pointer_events.as_deref() == Some("auto") {
                 el.occlude()
             } else {
-                el.block_mouse_except_scroll()
+                el.block_non_ancestor_mouse()
             };
         }
     }
@@ -5685,6 +7112,15 @@ pub(crate) fn build_host_container(
         if let Some(content) = joined_text_content(ctx.tree, element) {
             el = el.aria_value(content);
         }
+    }
+
+    if element.custom_props().get("windowDrag").and_then(|v| v.as_bool()) == Some(true) {
+        el = crate::window_drag::apply(el);
+    } else if crate::window_drag::is_control(element.events(), element.custom_props()) {
+        el = crate::window_drag::control(el);
+    }
+    if let Some(kind) = element.custom_props().get("windowControl").and_then(|v| v.as_str()) {
+        el = crate::window_drag::caption_button(el, kind);
     }
 
     // Wire up events.
@@ -5805,14 +7241,19 @@ pub(crate) fn build_host_container(
                     } else {
                         None
                     };
-                    el = el.on_hover(move |&is_hovered, _window, _cx| {
+                    el = el.on_hover(move |&is_hovered, window, _cx| {
+                        let (x, y) = point_to_xy(window.mouse_position());
                         if is_hovered {
                             emit_event_full(&callback_enter, id, "mouseEnter", |p| {
                                 p.hovered = Some(true);
+                                p.x = Some(x);
+                                p.y = Some(y);
                             });
                         } else {
                             emit_event_full(&callback_leave, id, "mouseLeave", |p| {
                                 p.hovered = Some(false);
+                                p.x = Some(x);
+                                p.y = Some(y);
                             });
                         }
                     });
@@ -5835,6 +7276,9 @@ pub(crate) fn build_host_container(
             }
 
             // ── File drop (Finder / OS paths) ────────────────────
+            "fileDragChange" => {
+                el = crate::file_drag::attach(el, id, callback);
+            }
             "fileDrop" => {
                 el = el.on_drop(move |dropped: &gpui::ExternalPaths, window, _cx| {
                     emit_file_drop(&callback, id, dropped, window.mouse_position());
@@ -5859,6 +7303,27 @@ pub(crate) fn build_host_container(
                         p.delta_y = Some(f64::from(f32::from(pixel_delta.y)));
 
                         p.touch_phase = Some(match scroll_event.touch_phase {
+                            gpui::TouchPhase::Started => "started".to_string(),
+                            gpui::TouchPhase::Moved => "moved".to_string(),
+                            gpui::TouchPhase::Ended => "ended".to_string(),
+                            gpui::TouchPhase::Cancelled => "cancelled".to_string(),
+                        });
+                    });
+                });
+            }
+
+            // ── Trackpad pinch (Koko) ──────────────────────────
+            // GPUI's PinchEvent: macOS magnify, Wayland pointer-gestures and
+            // XInput 2.4 pinches. Windows precision touchpads send Ctrl+wheel.
+            "pinch" => {
+                el = el.on_pinch(move |pinch, _window, _cx| {
+                    emit_event_full(&callback, id, "pinch", |p| {
+                        let (x, y) = point_to_xy(pinch.position);
+                        p.x = Some(x);
+                        p.y = Some(y);
+                        p.scale = Some(f64::from(pinch.delta));
+                        p.modifiers = Some(pinch.modifiers.into());
+                        p.touch_phase = Some(match pinch.phase {
                             gpui::TouchPhase::Started => "started".to_string(),
                             gpui::TouchPhase::Moved => "moved".to_string(),
                             gpui::TouchPhase::Ended => "ended".to_string(),
@@ -6241,7 +7706,7 @@ fn text_content(
 
 /// Explicit `userSelect` on this node. `None` means inherit; the ancestor
 /// that set the value already owns the start region.
-fn selection_start_flag(style: Option<&StyleDesc>) -> Option<bool> {
+pub(crate) fn selection_start_flag(style: Option<&StyleDesc>) -> Option<bool> {
     match style.and_then(|style| style.user_select.as_deref()) {
         Some("none") => Some(false),
         Some("text") | Some("auto") => Some(true),
@@ -6286,6 +7751,10 @@ where
     }
     if let Some(active_style) = style.active.as_deref() {
         el = el.active(|refinement| apply_styles(refinement, active_style));
+    }
+    if let Some(drag_style) = style.drag_over.as_deref() {
+        let drag_style = drag_style.clone();
+        el = el.drag_over::<gpui::ExternalPaths>(move |refinement, _, _, _| apply_styles(refinement, &drag_style));
     }
     // `focusVisible` needs the focus handle, so `apply_focus_visible` applies
     // it where the element calls track_focus.
@@ -7139,6 +8608,7 @@ pub fn apply_batch_to_tree(tree: &mut RetainedTree, bytes: &[u8]) -> BatchResult
     // Phase 3: apply. Cannot fail.
     let mut destroyed_ids: Vec<f64> = Vec::new();
     for batch_op in parsed {
+        if !matches!(&batch_op, BatchOp::SetStyle { .. }) && !matches!(&batch_op, BatchOp::SetCustomProp {key,..} if key == "paintTranslate") && !matches!(&batch_op, BatchOp::SetCustomProp {key,..} if key == "paintTransform") { tree.full_redraw = true; }
         match batch_op {
             BatchOp::CreateElement { id, element_type } => {
                 tree.create_element(id, element_type);
@@ -7502,6 +8972,9 @@ pub struct WindowOptions {
     pub height: Option<f64>,
     pub min_width: Option<f64>,
     pub min_height: Option<f64>,
+    /// Koko (#292): the interface zoom the window opens at (`setUiZoom`), so the first frame
+    /// is already drawn at it. `min_width`/`min_height` stay in OS points.
+    pub ui_zoom: Option<f64>,
     pub resizable: Option<bool>,
     pub fullscreen: Option<bool>,
     /// Plain alpha transparency. Prefer `window_background` when you need blur.
@@ -7513,6 +8986,19 @@ pub struct WindowOptions {
     pub window_background: Option<String>,
     pub traffic_light_x: Option<f64>,
     pub traffic_light_y: Option<f64>,
+    /// Koko (WP3), Linux: `"client"` asks for client-side decorations (the app
+    /// draws the title bar and its buttons); `"server"` (default) for the
+    /// compositor's. X11 without a compositing manager always gets server ones.
+    pub window_decorations: Option<String>,
+    /// Koko (WP3), Windows and Linux: a saved frame to open at, in GPUI's
+    /// global logical coordinates (`getWindowBounds`). Both must be set; a
+    /// frame that is no longer on a connected display opens centered.
+    pub x: Option<f64>,
+    pub y: Option<f64>,
+    /// Open maximized, restoring to the frame above.
+    pub maximized: Option<bool>,
+    /// The display the frame was on (`getWindowBounds().display`).
+    pub display: Option<String>,
     /// Give the window key focus when it opens. `false` opens it behind the
     /// active app, like `open -g`. Ignored on Linux.
     pub focus: Option<bool>,
@@ -7542,6 +9028,7 @@ impl Default for WindowOptions {
             height: Some(600.0),
             min_width: None,
             min_height: None,
+            ui_zoom: None,
             resizable: Some(true),
             fullscreen: Some(false),
             transparent: Some(false),
@@ -7549,6 +9036,11 @@ impl Default for WindowOptions {
             window_background: None,
             traffic_light_x: None,
             traffic_light_y: None,
+            window_decorations: None,
+            x: None,
+            y: None,
+            maximized: None,
+            display: None,
             focus: Some(true),
             show: Some(true),
             app_id: None,
@@ -7625,12 +9117,11 @@ fn to_gpui_window_options(
         (Some(x), Some(y)) => Some(gpui::point(gpui::px(x as f32), gpui::px(y as f32))),
         _ => None,
     };
-    let window_background = match options.window_background.as_deref() {
-        Some("transparent") => gpui::WindowBackgroundAppearance::Transparent,
-        Some("blurred") => gpui::WindowBackgroundAppearance::Blurred,
-        Some("opaque") => gpui::WindowBackgroundAppearance::Opaque,
-        _ if options.transparent.unwrap_or(false) => gpui::WindowBackgroundAppearance::Transparent,
-        _ => gpui::WindowBackgroundAppearance::Opaque,
+    // Koko: the names `setWindowBackground` takes, Windows 11 system backdrops included (window_platform.rs).
+    let window_background = match options.window_background.as_deref().and_then(crate::window_platform::background_name) {
+        Some(appearance) => appearance,
+        None if options.transparent.unwrap_or(false) => gpui::WindowBackgroundAppearance::Transparent,
+        None => gpui::WindowBackgroundAppearance::Opaque,
     };
     let window_min_size = match (options.min_width, options.min_height) {
         (Some(width), Some(height)) => {
@@ -7640,6 +9131,8 @@ fn to_gpui_window_options(
     };
     let window_bounds = if options.fullscreen.unwrap_or(false) {
         gpui::WindowBounds::Fullscreen(bounds)
+    } else if options.maximized.unwrap_or(false) {
+        gpui::WindowBounds::Maximized(bounds)
     } else {
         gpui::WindowBounds::Windowed(bounds)
     };
@@ -7651,12 +9144,22 @@ fn to_gpui_window_options(
             appears_transparent: titlebar_transparent,
             traffic_light_position,
         }),
+        app_owns_titlebar_drag: titlebar_transparent,
+        // Display-rate inactive motion parks when the window is occluded.
+        // Keep the previous cadence selectable for diagnostic comparisons.
+        inactive_frame_interval: if std::env::var("KOKO_FULL_RATE").as_deref()==Ok("0") { Some(std::time::Duration::from_micros(33_333)) } else { None },
         is_resizable: options.resizable.unwrap_or(true),
         window_background,
         window_min_size,
         focus: options.focus.unwrap_or(true),
         show: options.show.unwrap_or(true),
         app_id: options.app_id.clone(),
+        display_id: crate::automation_display::display(),
+        window_decorations: match options.window_decorations.as_deref() {
+            Some("client") => Some(gpui::WindowDecorations::Client),
+            Some("server") => Some(gpui::WindowDecorations::Server),
+            _ => None,
+        },
         ..Default::default()
     };
 
@@ -8328,4 +9831,16 @@ fn check_font(bytes: &[u8]) -> std::result::Result<(), String> {
         return Err("font has no glyph for \"m\"".to_string());
     }
     Ok(())
+}
+
+impl GpuixView {
+    fn list_state(&self, id: u64) -> Option<gpui::ListState> {
+        self.virtual_lists.get(&id).map(|entry| entry.state.clone())
+            .or_else(|| self.custom_registry.virtual_list_state(id))
+    }
+
+    pub(crate) fn observed_scrolls(&self) -> std::collections::HashMap<u64, gpui::ListState> {
+        self.virtual_lists.iter().map(|(id, entry)| (*id, entry.state.clone()))
+            .chain(self.custom_registry.virtual_list_states()).collect()
+    }
 }

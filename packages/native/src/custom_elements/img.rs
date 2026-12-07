@@ -81,18 +81,25 @@ enum ImgSource {
     Invalid,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub struct ImgElement {
     source: ImgSource,
     object_fit: ImgObjectFit,
     alt: String,
     dropped: Option<std::sync::Arc<gpui::RenderImage>>,
+    image_lease: Option<String>,
+    /// `load` was sent for the current source.
+    load_reported: bool,
 }
 
 impl ImgElement {
     fn load_src(&mut self, src: &str) {
         let src = src.trim();
-        self.source = if src.is_empty() {
+        if self.image_lease.as_deref() == Some(src) { return; }
+        self.load_reported = false;
+        if let Some(old) = self.image_lease.take() { release_image(&old); }
+        self.image_lease = Some(src.to_owned());
+        self.source = lease_image(src, || if src.is_empty() {
             ImgSource::Empty
         } else if src.starts_with("data:") {
             // TODO: Replace JSON data URLs with binary mutations to keep base64 decoding off paint.
@@ -105,7 +112,7 @@ impl ImgElement {
             ImgSource::Uri(uri)
         } else {
             ImgSource::Path(src.into())
-        };
+        });
     }
 }
 
@@ -231,6 +238,14 @@ impl CustomElement for ImgElement {
             }
         }
 
+        if ctx.events.contains("load") && !self.load_reported {
+            if let Some(loaded) = image_source(&self.source).and_then(|source| source.koko_loaded(window, _cx)) {
+                self.load_reported = true;
+                let (callback, id) = (ctx.event_callback.clone(), ctx.id);
+                // After this frame: the handler may set state, which must not re-enter this build.
+                window.on_next_frame(move |_, _| crate::renderer::emit_event_full(&callback, id, "load", |payload| payload.value = Some(if loaded { "loaded" } else { "failed" }.into())));
+            }
+        }
         let mut el =
             crate::accessibility::apply_accessibility(el, ctx.props, Some(gpui::Role::Image));
         el = crate::accessibility::apply_image_label(el, ctx.props, &self.alt);
@@ -265,7 +280,7 @@ impl CustomElement for ImgElement {
     }
 
     fn supported_events(&self) -> &'static [&'static str] {
-        &["click", "mouseEnter", "mouseLeave", "fileDrop"]
+        &["click", "mouseEnter", "mouseLeave", "fileDrop", "load"]
     }
 
     fn destroy(&mut self) {}
@@ -286,6 +301,7 @@ impl CustomElement for ImgElement {
         image: std::sync::Arc<gpui::RenderImage>,
     ) -> Option<std::sync::Arc<gpui::RenderImage>> {
         let previous = self.live_image();
+        if let Some(src) = self.image_lease.take() { release_image(&src); }
         self.source = ImgSource::Render(image);
         previous
     }
@@ -484,7 +500,9 @@ impl CustomElement for SvgElement {
             .and_then(|style| style.color.as_deref())
             .and_then(crate::color::parse_color_rgba)
             .unwrap_or_else(|| gpui::rgb(0xe2e2e2).into());
+        let degrees = ctx.style.and_then(|s|s.rotate).or_else(||ctx.props.get("rotate").and_then(serde_json::Value::as_f64)).filter(|v| v.is_finite()).unwrap_or(0.0);
         let mut icon = gpui::svg()
+            .with_transformation(gpui::Transformation::rotate(gpui::radians(degrees.to_radians() as f32)))
             .data(bytes)
             .flex_none()
             .text_color(tint)
@@ -514,4 +532,124 @@ impl CustomElement for SvgElement {
     }
 
     fn destroy(&mut self) {}
+}
+
+impl Drop for ImgElement {
+    fn drop(&mut self) {
+        if let Some(src) = self.image_lease.take() { release_image(&src); }
+    }
+}
+// Included in custom_elements::img. The retained visible/overscan host owns a
+// lease, including a lightbox's independent lease. Inactive entries are LRU and
+// byte bounded; leaving the last image screen flushes them all. No idle timer.
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+#[derive(Debug)]
+struct ResidentImage {
+    source: ImgSource,
+    leases: usize,
+    touched: u64,
+}
+
+#[derive(Default)]
+struct ImageMemory {
+    entries: HashMap<String, ResidentImage>,
+    clock: u64,
+    evictions: u64,
+}
+
+thread_local! {
+    static IMAGE_MEMORY: RefCell<ImageMemory> = RefCell::new(ImageMemory::default());
+}
+
+fn image_memory_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("KOKO_IMAGE_MEMORY").as_deref() != Ok("0"))
+}
+
+fn image_source(source: &ImgSource) -> Option<gpui::ImageSource> {
+    match source {
+        ImgSource::Path(path) => Some(path.clone().into()),
+        ImgSource::Uri(uri) => Some(uri.clone().into()),
+        ImgSource::Data(image) => Some(image.clone().into()),
+        ImgSource::Render(image) => Some(image.clone().into()),
+        _ => None,
+    }
+}
+
+fn lease_image(src: &str, create: impl FnOnce() -> ImgSource) -> ImgSource {
+    if !image_memory_enabled() || src.is_empty() { return create(); }
+    IMAGE_MEMORY.with(|memory| {
+        let mut memory = memory.borrow_mut();
+        memory.clock += 1;
+        let touched = memory.clock;
+        let entry = memory.entries.entry(src.to_owned()).or_insert_with(|| ResidentImage {
+            source: create(), leases: 0, touched,
+        });
+        entry.leases += 1;
+        entry.touched = touched;
+        entry.source.clone()
+    })
+}
+
+fn release_image(src: &str) {
+    if !image_memory_enabled() { return; }
+    IMAGE_MEMORY.with(|memory| {
+        let mut memory = memory.borrow_mut();
+        memory.clock += 1;
+        let touched = memory.clock;
+        if let Some(entry) = memory.entries.get_mut(src) {
+            entry.leases = entry.leases.saturating_sub(1);
+            entry.touched = touched;
+        }
+    });
+}
+
+fn image_cost(key: &str, entry: &ResidentImage, cx: &gpui::App) -> (usize, usize) {
+    let encoded = if let ImgSource::Data(image) = &entry.source { image.bytes().len() } else { 0 };
+    let decoded = image_source(&entry.source).and_then(|source| source.cached_image(cx))
+        .map_or(0, |image| (0..image.frame_count()).map(|frame| image.as_bytes(frame).map_or(0, <[u8]>::len)).sum());
+    // GPU estimate is pixel bytes, not actual allocated atlas texture capacity.
+    (key.len().saturating_add(encoded).saturating_add(decoded), decoded)
+}
+
+pub(crate) fn image_memory_stats(cx: &gpui::App) -> serde_json::Value {
+    IMAGE_MEMORY.with(|memory| {
+        let memory = memory.borrow();
+        let (mut cpu, mut gpu, mut active, mut dormant) = (0usize, 0usize, 0usize, 0usize);
+        for (key, entry) in &memory.entries {
+            let cost = image_cost(key, entry, cx);
+            cpu = cpu.saturating_add(cost.0); gpu = gpu.saturating_add(cost.1);
+            if entry.leases > 0 { active += 1; } else { dormant += cost.0 + cost.1; }
+        }
+        serde_json::json!({"entries":memory.entries.len(),"leasedImages":active,"cpuBytes":cpu,
+            "gpuPixelBytesEstimate":gpu,"dormantBytes":dormant,"dormantBudgetBytes":16*1024*1024,
+            "evictions":memory.evictions,"enabled":image_memory_enabled()})
+    })
+}
+
+pub(crate) fn trim_image_memory(window: &mut gpui::Window, cx: &mut gpui::App) {
+    if !image_memory_enabled() { return; }
+    let victims = IMAGE_MEMORY.with(|memory| {
+        let mut memory = memory.borrow_mut();
+        let active = memory.entries.values().any(|entry| entry.leases > 0);
+        let mut dormant: Vec<_> = memory.entries.iter().filter(|(_, entry)| entry.leases == 0)
+            .map(|(key, entry)| { let cost = image_cost(key, entry, cx); (key.clone(), entry.touched, cost.0.saturating_add(cost.1)) }).collect();
+        dormant.sort_unstable_by_key(|entry| entry.1);
+        let mut bytes: usize = dormant.iter().map(|entry| entry.2).sum();
+        let mut count = memory.entries.len();
+        let mut victims = Vec::new();
+        for (key, _, cost) in dormant {
+            if active && bytes <= 16 * 1024 * 1024 && count <= 128 { break; }
+            if let Some(entry) = memory.entries.remove(&key) {
+                victims.push(entry.source);
+                bytes = bytes.saturating_sub(cost); count -= 1; memory.evictions += 1;
+            }
+        }
+        victims
+    });
+    for source in victims {
+        if let Some(source) = image_source(&source) { source.evict(Some(&mut *window), cx); }
+    }
 }

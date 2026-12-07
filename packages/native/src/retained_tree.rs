@@ -253,6 +253,11 @@ pub struct RetainedTree {
     /// Dim other focusables while a control has keyboard focus. Set per root.
     keyboard_focus_dim: bool,
     next_revision: u64,
+    pub(crate) paint_updates: HashSet<u64>,
+    pub(crate) subtree_translation_updates: HashSet<u64>,
+    pub(crate) subtree_transform_updates: HashSet<u64>,
+    pub(crate) full_redraw: bool,
+    pub(crate) paint_replay_enabled: bool,
     /// Something a frame would draw changed since the last `take_dirty`. A batch
     /// of resends, which is what a re-render with unchanged props produces,
     /// leaves it false, so the window is not asked to rebuild its element tree
@@ -261,6 +266,7 @@ pub struct RetainedTree {
 }
 
 impl RetainedTree {
+    pub(crate) fn koko_motion_revision(&self) -> u64 { self.next_revision }
     pub fn new() -> Self {
         Self {
             elements: ElementMap::default(),
@@ -271,6 +277,11 @@ impl RetainedTree {
             root_id: None,
             keyboard_focus_dim: true,
             next_revision: 1,
+            paint_updates: HashSet::new(),
+            subtree_translation_updates: HashSet::new(),
+            subtree_transform_updates: HashSet::new(),
+            full_redraw: true,
+            paint_replay_enabled: false,
             dirty: false,
         }
     }
@@ -343,7 +354,10 @@ impl RetainedTree {
         self.mark_changed_detail(id, false);
     }
 
+    pub(crate) fn mark_paint_fallback(&mut self, id: u64) { self.mark_render_changed(id); }
+
     fn mark_changed_detail(&mut self, id: u64, search: bool) {
+        self.full_redraw = true;
         let revision = self.take_revision();
         let mut current = Some(id);
         while let Some(current_id) = current {
@@ -387,6 +401,11 @@ impl RetainedTree {
     fn destroy_element_recursive(&mut self, id: u64, destroyed: &mut Vec<u64>) {
         if let Some(element) = self.elements.remove(&id) {
             self.motion_ids.remove(&id);
+            self.subtree_translation_updates.remove(&id);
+            crate::subtree_translation::forget(id);
+            self.subtree_transform_updates.remove(&id);
+            crate::subtree_transform::forget(id);
+            crate::file_drag::forget(id);
             self.focusable_ids.remove(&id);
             self.anchored_count -= usize::from(element.element_type == "anchored");
             destroyed.push(id);
@@ -452,6 +471,7 @@ impl RetainedTree {
     /// are two `Arc`s holding the same style. Only a pointer miss pays for the
     /// ~80-field compare, which is what decides whether this repaints.
     pub fn set_style(&mut self, id: u64, style: Arc<StyleDesc>) {
+        let paint_only = self.paint_replay_enabled && self.elements.get(&id).is_some_and(|element| crate::paint_replay::paint_only(element, &style));
         let mut changed = false;
         if let Some(element) = self.elements.get_mut(&id) {
             let same = element
@@ -464,7 +484,8 @@ impl RetainedTree {
             }
         }
         if changed {
-            self.mark_render_changed(id);
+            if paint_only { self.paint_updates.insert(id); self.dirty = true; }
+            else { self.mark_render_changed(id); }
         }
     }
 
@@ -511,6 +532,10 @@ impl RetainedTree {
         let mut changed = false;
         let is_highlight = key == "highlight";
         let is_motion = key == "motion";
+        let is_translation = key == "paintTranslate" && crate::subtree_translation::valid(&value);
+        let had_translation = self.elements.get(&id).is_some_and(|e|e.custom_props().contains_key("paintTranslate"));
+        let is_transform = key == "paintTransform" && crate::subtree_transform::valid(&value) && !value.is_null();
+        let had_transform = self.elements.get(&id).is_some_and(|e|e.custom_props().contains_key("paintTransform"));
         let is_tab_index = key == "tabIndex";
         let was_declaration = self
             .elements
@@ -559,7 +584,17 @@ impl RetainedTree {
                 self.motion_ids.remove(&id);
             }
         }
-        self.mark_render_changed(id);
+        if is_transform && had_transform {self.subtree_transform_updates.insert(id); self.dirty = true;}
+        else if is_translation && had_translation && self.elements.get(&id).is_some_and(|e|e.custom_props().contains_key("paintTranslate")) {self.subtree_translation_updates.insert(id); self.dirty = true;}
+        else {
+            // Installing a scope on an already-cached subtree needs one fresh
+            // paint so every descendant records its new scope and raw masks.
+            if (is_translation && !had_translation) || (is_transform && !had_transform) {
+                let mut pending=self.elements.get(&id).map(|e|e.children.clone()).unwrap_or_default();
+                while let Some(child)=pending.pop(){if let Some(e)=self.elements.get(&child){pending.extend(&e.children);}self.mark_render_changed(child);}
+            }
+            self.mark_render_changed(id);
+        }
         let is_declaration = self
             .elements
             .get(&id)
@@ -788,6 +823,11 @@ fn element_to_json(
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
+            let mut custom = custom;
+            if element.element_type == "input" && element.custom_props().get("secure").and_then(|v| v.as_bool()) == Some(true) {
+                custom.remove("value");
+                custom.remove("aria-valuetext");
+            }
             obj.insert("customProps".to_string(), serde_json::Value::Object(custom));
         }
     }

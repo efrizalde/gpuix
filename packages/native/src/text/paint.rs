@@ -33,8 +33,10 @@ use super::selection::{self, SelectionState};
 /// without an App context. All real access is single-threaded, so the mutex is
 /// always uncontended.
 pub type SharedSelection = Arc<Mutex<SelectionState>>;
+include!("../selection_cache.rs");
 
 /// One painted text element, registered per frame in document order.
+#[derive(Clone)]
 struct RegEntry {
     key: Arc<str>,
     text: SharedString,
@@ -48,9 +50,11 @@ struct RegEntry {
 /// `userSelect: "none"` chrome and native inputs register `selectable: false`
 /// so a same-row nearest-text clamp cannot steal their press. An explicit
 /// `userSelect: "text"` island registers `true` and can override an ancestor.
+#[derive(Clone)]
 struct StartRegion {
     bounds: Bounds<gpui::Pixels>,
     selectable: bool,
+    geometry: Option<gpui::SubtreeGeometry>,
 }
 
 /// One highlight wash painted this frame, with the boxes it actually drew.
@@ -116,8 +120,8 @@ pub fn selection_frame_reset(
 ///
 /// Only `track_host_bounds` and `bounds_tracker` call this, so a start region is
 /// always the same box automation already uses. Last painted region that contains the point wins.
-pub fn record_start_region(bounds: Bounds<gpui::Pixels>, selectable: bool) {
-    START_REGIONS.with(|r| r.borrow_mut().push(StartRegion { bounds, selectable }));
+pub fn record_start_region(bounds: Bounds<gpui::Pixels>, selectable: bool,geometry:Option<gpui::SubtreeGeometry>) {
+    START_REGIONS.with(|r| r.borrow_mut().push(StartRegion { bounds, selectable,geometry }));
 }
 
 /// Last painted start region that contains `position`.
@@ -189,6 +193,11 @@ pub enum HighlightSource {
     Resolved(Arc<super::search::HighlightContext>),
     /// `<code>`, `<markdown>`, `<diff>`: text the retained tree never sees.
     Native(Arc<super::search::HighlightContext>),
+    NativeFragment {
+        context: Arc<super::search::HighlightContext>, key: Arc<str>, text: SharedString,
+        range: Range<usize>,
+        washes: std::rc::Rc<std::cell::RefCell<Option<Vec<super::search::Wash>>>>,
+    },
 }
 
 pub struct SelectableText {
@@ -207,11 +216,24 @@ pub struct SelectableText {
     /// Paints additional quads under the glyphs before the selection wash:
     /// inline-code pills, word-diff highlights. Receives the laid-out text so
     /// it can turn byte ranges into rects with [`range_rects`].
+    pub retained_layout: Option<TextLayout>,
+    pub run_provider: Option<std::rc::Rc<dyn Fn()->Vec<TextRun>>>,
     pub extra_wash: Option<Box<dyn Fn(&TextLayout, &mut Window)>>,
+    /// Single-run text: how its links are underlined (always, or the one under the pointer).
+    pub link_underline: Option<LinkUnderline>,
+    /// One fragment of a wider inline flow (`markdown_inline.rs`): the link underlines it draws, placed by the flow.
+    pub underlines: Vec<FragmentUnderline>,
     /// Clickable byte ranges and their payloads, typically link URLs.
+    pub shared_links: Option<Arc<Vec<(Range<usize>, String)>>>,
     pub links: Vec<(Range<usize>, String)>,
     /// Called with the payload of the range under a click.
-    pub on_link: Option<Arc<dyn Fn(&str)>>,
+    pub on_link: Option<Arc<dyn Fn(&str, Option<(f64, f64)>)>>,
+    /// Koko: the hitbox that must be under the pointer (nothing painted in front of it) for a link to take a
+    /// click or show its hover underline. An inline flow passes its own, which spans all its pieces; `None` makes
+    /// the text insert one for itself when it has links.
+    pub link_gate: Option<gpui::Hitbox>,
+    /// `underlines` are the hovered link's (not every link's): painted only while `link_gate` is under the pointer.
+    pub hover_underlines: bool,
     /// False under `userSelect: "none"`: the text is still painted, logged and
     /// clickable, but it does not join the selection registry.
     pub selectable: bool,
@@ -237,14 +259,59 @@ impl SelectableText {
             runs,
             selection,
             wash_color,
+            retained_layout: None,
+            run_provider: None,
             extra_wash: None,
+            link_underline: None,
+            underlines: Vec::new(),
+            shared_links: None,
             links: Vec::new(),
             on_link: None,
+            link_gate: None,
+            hover_underlines: false,
             selectable: true,
             group: None,
             highlight: None,
         }
     }
+}
+
+/// How single-run text underlines its links.
+#[derive(Clone)]
+pub struct LinkUnderline {
+    pub color: Hsla,
+    /// Every link, or only the one under the pointer.
+    pub always: bool,
+    /// One entry per link: the bytes to underline. A link that leads with an icon is clickable on the icon, but only
+    /// its text is underlined.
+    pub ranges: Arc<Vec<Range<usize>>>,
+}
+
+/// A link underline drawn by one fragment of an inline flow: a 1 px line under each visual line of `range`, `below`
+/// px under that line's top (the flow's prose baseline plus a fixed drop, the same for every fragment whatever its
+/// font), reaching `lead` px left of the first line and `trail` px right of the last where the link continues into
+/// the neighbouring fragment on the same line.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FragmentUnderline {
+    pub range: Range<usize>,
+    pub color: Hsla,
+    pub below: f32,
+    /// The line's own height in the window, shared by every piece on it; `below` places the rows of a piece that wraps.
+    pub line_y: Option<gpui::Pixels>,
+    pub lead: f32,
+    pub trail: f32,
+}
+
+/// One straight 1 px link line, snapped to device pixels so every piece of a link lands on the same row.
+fn paint_link_line(window: &mut Window, left: gpui::Pixels, right: gpui::Pixels, y: gpui::Pixels, color: Hsla) {
+    let scale = window.scale_factor();
+    let snap = |value: gpui::Pixels| gpui::px((f32::from(value) * scale).round() / scale);
+    let (left, right, y) = (snap(left), snap(right), snap(y));
+    if right <= left {
+        return;
+    }
+    let rect = Bounds { origin: point(left, y), size: gpui::size(right - left, gpui::px(1.0)) };
+    window.paint_quad(quad(rect, gpui::px(0.0), color, gpui::px(0.0), gpui::transparent_black(), Default::default()));
 }
 
 /// A selectable text element: `StyledText` with a canvas underlay that paints
@@ -258,23 +325,42 @@ pub fn selectable_text(opts: SelectableText) -> gpui::AnyElement {
         selection,
         wash_color,
         extra_wash,
+        retained_layout,
+        run_provider,
         links,
+        shared_links,
+        link_underline,
+        underlines,
         on_link,
+        link_gate,
+        hover_underlines,
         selectable,
         group,
         highlight,
     } = opts;
+    let links=shared_links.unwrap_or_else(||Arc::new(links));
     let key = selection_key(element_id, sub);
 
     let styled = match runs {
         Some(runs) => StyledText::new(text.clone()).with_runs(runs),
         None => StyledText::new(text.clone()),
     };
+    let styled=if let Some(provider)=run_provider {styled.with_runs_provider(provider)}else{styled};
+    let styled=if let Some(layout)=retained_layout {styled.with_layout(layout)}else{styled};
     let layout = styled.layout().clone();
 
+    // A link takes a click, and shows its hover underline, only while nothing painted in front of the text (the
+    // floating composer over the transcript) has the pointer: the links are hit-tested here by position, so
+    // without a hitbox in GPUI's hit test a click on that card would open the link underneath it.
+    let own_gate = link_gate.is_none()
+        && !links.is_empty()
+        && (on_link.is_some() || link_underline.as_ref().is_some_and(|line| !line.always));
     let underlay = canvas(
-        |_, _, _| (),
-        move |_, _, window, _| {
+        move |bounds, window, _| {
+            link_gate.or_else(|| own_gate.then(|| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal)))
+        },
+        move |_, gate: Option<gpui::Hitbox>, window, _| {
+            let gate_open = |window: &Window| gate.as_ref().is_none_or(|gate| gate.is_under_pointer(window));
             if let Some(paint) = &extra_wash {
                 paint(&layout, window);
             }
@@ -287,6 +373,14 @@ pub fn selectable_text(opts: SelectableText) -> gpui::AnyElement {
                 Some(HighlightSource::Native(ctx)) => {
                     super::search::washes_for_native_run(ctx, &key, &text)
                 }
+                Some(HighlightSource::NativeFragment { context, key, text, range, washes }) => {
+                    let mut cache = washes.borrow_mut();
+                    let all = cache.get_or_insert_with(|| super::search::washes_for_native_run(context, key, text));
+                    all.iter().filter_map(|wash| {
+                        let a=range.start.max(wash.range.start); let b=range.end.min(wash.range.end);
+                        (a<b).then(|| { let mut wash=wash.clone(); wash.range=a-range.start..b-range.start; wash })
+                    }).collect()
+                },
                 None => Vec::new(),
             };
             paint_highlight_washes(&layout, element_id, sub, &text, &washes, window);
@@ -316,8 +410,38 @@ pub fn selectable_text(opts: SelectableText) -> gpui::AnyElement {
                 });
             }
             PAINTED.with(|p| p.borrow_mut().push(text.clone()));
+            let underlines_shown = !hover_underlines || gate_open(window);
+            for underline in underlines.iter().filter(|_| underlines_shown) {
+                let rects = range_rects(&layout, &underline.range, 0.0, 0.0);
+                let last = rects.len().saturating_sub(1);
+                for (index, rect) in rects.into_iter().enumerate() {
+                    let left = rect.left() - if index == 0 { gpui::px(underline.lead) } else { gpui::px(0.0) };
+                    let right = rect.right() + if index == last { gpui::px(underline.trail) } else { gpui::px(0.0) };
+                    let y = underline.line_y.unwrap_or(rect.top() + gpui::px(underline.below));
+                    paint_link_line(window, left, right, y, underline.color);
+                }
+            }
+            if let Some(line) = &link_underline {
+                let hit = |position| layout.index_for_position(position).ok().and_then(|ix| links.iter().position(|(r,_)|r.contains(&ix)));
+                let hovered = if line.always || !gate_open(window) { None } else { hit(window.mouse_position()) };
+                let ranges: Vec<&Range<usize>> = if line.always { line.ranges.iter().collect() } else { hovered.and_then(|index| line.ranges.get(index)).into_iter().collect() };
+                for range in ranges {
+                    for rect in link_line_rects(&layout, &text, range) {
+                        paint_link_line(window, rect.left(), rect.right(), rect.bottom() - gpui::px(2.0), line.color);
+                    }
+                }
+                if !line.always {
+                    let layout=layout.clone(); let links=links.clone(); let gate=gate.clone();
+                    window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, window, _cx| {
+                        if phase != gpui::DispatchPhase::Bubble { return; }
+                        if gate.as_ref().is_some_and(|gate| !gate.is_under_pointer(window)) { if hovered.is_some() { window.refresh(); } return; }
+                        let next=layout.index_for_position(event.position).ok().and_then(|ix|links.iter().position(|(r,_)|r.contains(&ix)));
+                        if next != hovered { window.refresh(); }
+                    });
+                }
+            }
             if let Some(on_link) = &on_link {
-                register_link_listener(window, &layout, &links, on_link, &selection);
+                register_link_listener(window, &layout, &links, on_link, &selection, gate.clone());
             }
         },
     )
@@ -389,8 +513,9 @@ fn register_link_listener(
     window: &mut Window,
     layout: &TextLayout,
     links: &[(Range<usize>, String)],
-    on_link: &Arc<dyn Fn(&str)>,
+    on_link: &Arc<dyn Fn(&str, Option<(f64, f64)>)>,
     selection: &SharedSelection,
+    gate: Option<gpui::Hitbox>,
 ) {
     use gpui::{DispatchPhase, MouseButton, MouseUpEvent};
 
@@ -403,17 +528,21 @@ fn register_link_listener(
         on_link.clone(),
         selection.clone(),
     );
-    window.on_mouse_event(move |e: &MouseUpEvent, phase, _window, _cx| {
-        if phase != DispatchPhase::Bubble || e.button != MouseButton::Left {
+    window.on_mouse_event(move |e: &MouseUpEvent, phase, window, _cx| {
+        if phase != DispatchPhase::Bubble || !matches!(e.button, MouseButton::Left | MouseButton::Right) {
             return;
         }
         if !layout.bounds().contains(&e.position) {
             return;
         }
+        // Something painted in front of the text has the pointer (the composer over the transcript).
+        if gate.as_ref().is_some_and(|gate| !gate.is_under_pointer(window)) {
+            return;
+        }
         // A drag that ends on a link is a selection, not a navigation. gpui
         // dispatches bubble listeners in reverse registration order, so the
         // spans from the drag's mouse-moves are already resolved here.
-        if selection.lock().selected_text().is_some() {
+        if e.button == MouseButton::Left && selection.lock().selected_text().is_some() {
             return;
         }
         // `index_for_position` returns Err with the nearest index when the
@@ -423,7 +552,7 @@ fn register_link_listener(
             return;
         };
         if let Some((_, payload)) = links.iter().find(|(range, _)| range.contains(&ix)) {
-            on_link(payload);
+            on_link(payload, (e.button == MouseButton::Right).then(|| (f32::from(e.position.x) as f64, f32::from(e.position.y) as f64)));
         }
     });
 }
@@ -506,6 +635,7 @@ fn registry_point_on_line(position: gpui::Point<gpui::Pixels>) -> Option<(usize,
 fn resolve_drag(selection: &SharedSelection, head: (usize, usize)) -> bool {
     REGISTRY.with(|r| {
         let reg = r.borrow();
+        if let Some(result)=crate::markdown_view::resolve_drag(selection,reg[head.0].key.as_ref(),head.1) {return result;}
         let elements: Vec<selection::RegisteredText> = reg
             .iter()
             .map(|e| selection::RegisteredText {
@@ -691,6 +821,47 @@ fn range_rects_with_positions(
     inset_y: f32,
     position_for_index: impl Fn(usize) -> Option<gpui::Point<gpui::Pixels>>,
 ) -> Vec<Bounds<gpui::Pixels>> {
+    range_rows_with_positions(bounds, line_height, range, pad_x, inset_y, position_for_index).into_iter().map(|(rect, _)| rect).collect()
+}
+
+/// The rows of a link's underline in single-run text: `range_rects`, except that a row the link wraps from stops at
+/// its last glyph instead of running under the trailing space.
+pub fn link_line_rects(layout: &TextLayout, text: &str, range: &Range<usize>) -> Vec<Bounds<gpui::Pixels>> {
+    link_line_rects_with_positions(layout.bounds(), layout.line_height(), text, range, |index| layout.position_for_index(index))
+}
+
+fn link_line_rects_with_positions(
+    bounds: Bounds<gpui::Pixels>,
+    line_height: gpui::Pixels,
+    text: &str,
+    range: &Range<usize>,
+    position_for_index: impl Fn(usize) -> Option<gpui::Point<gpui::Pixels>>,
+) -> Vec<Bounds<gpui::Pixels>> {
+    let mut rows = range_rows_with_positions(bounds, line_height, range, 0.0, 0.0, &position_for_index);
+    let last = rows.len().saturating_sub(1);
+    for (rect, row) in rows.iter_mut().take(last) {
+        let mut end = row.end;
+        while end > row.start && text.as_bytes().get(end - 1).is_some_and(u8::is_ascii_whitespace) {
+            end -= 1;
+        }
+        if end < row.end {
+            if let Some(at) = position_for_index(end).filter(|at| at.y == rect.origin.y && at.x > rect.origin.x) {
+                rect.size.width = at.x - rect.origin.x;
+            }
+        }
+    }
+    rows.into_iter().map(|(rect, _)| rect).collect()
+}
+
+/// `range_rects` with the bytes each row covers.
+fn range_rows_with_positions(
+    bounds: Bounds<gpui::Pixels>,
+    line_height: gpui::Pixels,
+    range: &Range<usize>,
+    pad_x: f32,
+    inset_y: f32,
+    position_for_index: impl Fn(usize) -> Option<gpui::Point<gpui::Pixels>>,
+) -> Vec<(Bounds<gpui::Pixels>, Range<usize>)> {
     let mut rects = Vec::new();
     let mut cur = range.start;
     // Walk the range one visual row at a time: binary search for the furthest
@@ -724,12 +895,12 @@ fn range_rects_with_positions(
         };
         if let Some(p2) = position_for_index(seg_end) {
             if p2.x > p1.x {
-                rects.push(Bounds::new(
-                    point(p1.x - px(pad_x), p1.y + px(inset_y)),
-                    size(
-                        p2.x - p1.x + px(2.0 * pad_x),
-                        line_height - px(2.0 * inset_y),
+                rects.push((
+                    Bounds::new(
+                        point(p1.x - px(pad_x), p1.y + px(inset_y)),
+                        size(p2.x - p1.x + px(2.0 * pad_x), line_height - px(2.0 * inset_y)),
                     ),
+                    cur..seg_end,
                 ));
             }
         }
@@ -778,6 +949,18 @@ mod tests {
     }
 
     #[test]
+    fn link_line_stops_before_the_space_it_wraps_at() {
+        // "abcd efgh": the soft wrap after the space at byte 4 (byte 5 starts row 1).
+        let rects = link_line_rects_with_positions(Bounds::new(point(px(0.0), px(0.0)), size(px(50.0), px(44.0))), px(22.0), "abcd efgh", &(1..9), wrapped_position);
+        assert_eq!(rects.len(), 2);
+        assert_eq!((rects[0].origin.x, rects[0].size.width), (px(10.0), px(30.0)), "row 0 ends after 'd', not after the space");
+        assert_eq!((rects[1].origin.x, rects[1].size.width), (px(0.0), px(40.0)));
+        // Without a wrap the range keeps its own spaces.
+        let rects = link_line_rects_with_positions(Bounds::new(point(px(0.0), px(0.0)), size(px(50.0), px(44.0))), px(22.0), "abcd efgh", &(1..4), wrapped_position);
+        assert_eq!(rects[0].size.width, px(30.0));
+    }
+
+    #[test]
     fn range_crossing_soft_wrap_includes_first_continuation_glyph() {
         let rects = wrapped_range_rects(2..9);
         assert_eq!(rects.len(), 2);
@@ -786,4 +969,10 @@ mod tests {
         assert_eq!(rects[1].origin, point(px(0.0), px(22.0)));
         assert_eq!(rects[1].size, size(px(40.0), px(22.0)));
     }
+}
+
+pub(crate) fn translate_subtree_selection(values:&std::collections::HashMap<u64,gpui::Point<gpui::Pixels>>,deltas:&std::collections::HashMap<u64,gpui::Point<gpui::Pixels>>) {
+    REGISTRY.with(|r|for run in r.borrow_mut().iter_mut(){if let Some(delta)=run.key.split_once(':').and_then(|(id,_)|id.parse().ok()).and_then(|id|deltas.get(&id)){run.layout.translate(*delta);}});
+    START_REGIONS.with(|r|for region in r.borrow_mut().iter_mut(){if let Some(geometry)=&mut region.geometry{region.bounds.origin+=geometry.translate(values);}});
+    HIGHLIGHTS.with(|r|for highlight in r.borrow_mut().iter_mut(){if let Some(delta)=deltas.get(&highlight.element_id){for rect in &mut highlight.rects{rect.0+=delta.x.as_f32();rect.1+=delta.y.as_f32();}}});
 }

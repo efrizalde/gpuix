@@ -24,7 +24,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use web_time::Instant;
 
 use super::{CustomElement, CustomElementFactory, CustomRenderContext};
-use crate::renderer::{emit_event_full, emit_key_event, EventCallback};
+use crate::renderer::{emit_event_full, emit_key_event_with_selection, EventCallback};
 use crate::theme::Theme;
 
 actions!(
@@ -267,6 +267,17 @@ fn text_editor_bindings(
             bindings.push(KeyBinding::new(&format!("{prefix}-v"), Paste, context));
         }
     }
+    // Off macOS (WP3): ctrl-y redoes, and ctrl-home/ctrl-end are the text's ends (cmd-up/cmd-down
+    // there would be the Windows / Super key), as in the rich editor.
+    if !word_navigation_uses_alt {
+        bindings.extend([
+            KeyBinding::new("ctrl-y", Redo, context),
+            KeyBinding::new("ctrl-home", DocStart, context),
+            KeyBinding::new("ctrl-end", DocEnd, context),
+            KeyBinding::new("shift-ctrl-home", SelectDocStart, context),
+            KeyBinding::new("shift-ctrl-end", SelectDocEnd, context),
+        ]);
+    }
     bindings
 }
 
@@ -326,6 +337,11 @@ struct TextEditorElement {
     last_prop_value: Option<String>,
     theme: Theme,
     state: Option<Entity<TextEditorState>>,
+    intercept_keys: Vec<String>,
+    key_interceptor: Option<gpui::Subscription>,
+    secure: bool,
+    code: CodeEditorProps,
+    theme_generation: u64,
 }
 
 impl TextEditorElement {
@@ -340,11 +356,20 @@ impl TextEditorElement {
             last_prop_value: None,
             theme: Theme::dark(),
             state: None,
+            intercept_keys: Vec::new(),
+            key_interceptor: None,
+            secure: false,
+            code: CodeEditorProps::default(),
+            theme_generation: 0,
         }
     }
 }
 
 impl CustomElement for TextEditorElement {
+    fn translate_subtree(&mut self,delta:Point<Pixels>,cx:&mut Context<crate::renderer::GpuixView>){
+        if let Some(state)=&self.state{state.update(cx,|state,_|{if let Some(bounds)=&mut state.last_bounds{bounds.origin+=delta;}});}
+    }
+
     fn render(
         &mut self,
         ctx: CustomRenderContext,
@@ -374,6 +399,7 @@ impl CustomElement for TextEditorElement {
                 let callback = callback.clone();
                 let id = ctx.id;
                 let cursor = value.len();
+                let intercept_keys = self.intercept_keys.clone();
                 let state_focus_handle = focus_handle.clone();
                 cx.new(move |cx| TextEditorState {
                     element_id: id,
@@ -381,7 +407,11 @@ impl CustomElement for TextEditorElement {
                     emits_change,
                     emits_submit,
                     emits_key_down,
+                    intercept_keys,
                     emits_key_up,
+                    secure: false,
+                    secure_session: Default::default(),
+                    secure_subscriptions: Vec::new(),
                     focus_handle: state_focus_handle,
                     content: value,
                     placeholder: placeholder.into(),
@@ -411,13 +441,35 @@ impl CustomElement for TextEditorElement {
                     blink_anchor: cx.background_executor().now(),
                     blink_task: None,
                     pending_values: VecDeque::new(),
+                    decorations: Vec::new(),
                     undo_stack: VecDeque::new(),
                     redo_stack: Vec::new(),
                     last_edit: None,
+                    code: CodeEditor::default(),
+                    mirror_owner: next_mirror_owner(),
+                    mirrored: None,
                 })
             })
             .clone();
 
+        // Off macOS too (WP3): see the rich editor's interceptor.
+        if self.key_interceptor.is_none() {
+            let weak = state.downgrade();
+            self.key_interceptor = Some(cx.intercept_keystrokes(move |event, window, cx| {
+                if crate::key_intercept::replaying() { return; }
+                let Some(state) = weak.upgrade() else { return; };
+                let captured = state.update(cx, |state, _| {
+                    (state.emits_key_down && state.marked_range.is_none()
+                        && state.focus_handle.is_focused(window)
+                        && (state.intercept_keys.contains(&event.keystroke.key) || crate::key_intercept::pending()))
+                    .then(|| (state.element_id, state.focus_handle.clone(), state.intercept_keys.contains(&event.keystroke.key), state.publish_selection()))
+                });
+                if let Some((id, focus, cancellable, selection)) = captured {
+                    crate::key_intercept::capture(id, focus, cancellable, selection, window, cx);
+                }
+            }));
+        }
+        remember_editor(ctx.id, &state);
         let prop_changed = self.last_prop_value.as_ref() != Some(&self.value);
         state.update(cx, |state, cx| {
             state.callback = callback;
@@ -427,7 +479,18 @@ impl CustomElement for TextEditorElement {
                 cx.notify();
             }
             state.emits_key_down = emits_key_down;
+            state.intercept_keys = self.intercept_keys.clone();
             state.emits_key_up = emits_key_up;
+            state.secure = self.secure;
+            if state.secure && state.secure_subscriptions.is_empty() {
+                let focus = state.focus_handle.clone();
+                state.secure_subscriptions = vec![
+                    cx.on_focus(&focus, _window, |state, window, _| state.update_secure_input(window)),
+                    cx.on_blur(&focus, _window, |state, window, _| state.update_secure_input(window)),
+                    cx.observe_window_activation(_window, |state, window, _| state.update_secure_input(window)),
+                ];
+            }
+            state.update_secure_input(_window);
             state.placeholder = self.placeholder.clone().into();
             state.read_only = self.read_only;
             state.min_rows = self.min_rows.max(1);
@@ -439,9 +502,11 @@ impl CustomElement for TextEditorElement {
             if prop_changed {
                 state.sync_prop_value(self.value.clone(), cx);
             }
+            state.apply_code_props(&self.code, &self.theme, self.theme_generation, cx);
         });
         self.last_prop_value = Some(self.value.clone());
 
+        let clicked = state.downgrade();
         let element_id = gpui::SharedString::from(format!("__gpuix_editor_{}", ctx.id));
         let mut editor = div()
             .id(element_id)
@@ -474,13 +539,17 @@ impl CustomElement for TextEditorElement {
         {
             editor = editor.relative();
         }
-        let default_role = if self.multiline {
+        let default_role = if self.secure {
+            gpui::Role::PasswordInput
+        } else if self.multiline {
             gpui::Role::MultilineTextInput
         } else {
             gpui::Role::TextInput
         };
         editor = crate::accessibility::apply_accessibility(editor, ctx.props, Some(default_role));
-        if ctx.props.get("aria-valuetext").is_none() && !self.value.is_empty() {
+        if self.secure {
+            editor = editor.role(gpui::Role::PasswordInput).aria_value(crate::secure_input::mask(&self.value));
+        } else if ctx.props.get("aria-valuetext").is_none() && !self.value.is_empty() {
             editor = editor.aria_value(self.value.clone());
         }
         if !self.placeholder.is_empty() {
@@ -500,8 +569,10 @@ impl CustomElement for TextEditorElement {
             let id = ctx.id;
             // Match retained hosts: GPUI's semantic click is unreliable under
             // embedded AppKit pumping, so primary mouse-up is the click boundary.
-            editor = editor.on_mouse_up(MouseButton::Left, move |event, _window, _cx| {
+            editor = editor.on_mouse_up(MouseButton::Left, move |event, _window, cx| {
+                let selection = clicked.update(cx, |state, _| state.publish_selection()).ok().flatten();
                 emit_event_full(&callback, id, "click", |payload| {
+                    payload.selection = selection;
                     let (x, y) = crate::renderer::point_to_xy(event.position);
                     payload.x = Some(x);
                     payload.y = Some(y);
@@ -526,8 +597,11 @@ impl CustomElement for TextEditorElement {
 
     fn set_prop(&mut self, key: &str, value: serde_json::Value) {
         match key {
+            key if code_editor_prop(&mut self.code, key, &value) => {}
             "value" => self.value = value.as_str().unwrap_or_default().to_string(),
             "placeholder" => self.placeholder = value.as_str().unwrap_or_default().to_string(),
+            "secure" => self.secure = !self.multiline && value.as_bool().unwrap_or(false),
+            "interceptKeys" => self.intercept_keys = value.as_array().map(|keys| keys.iter().filter_map(|k| k.as_str().map(str::to_owned)).collect()).unwrap_or_default(),
             "readOnly" => self.read_only = value.as_bool().unwrap_or(false),
             "minRows" => self.min_rows = value.as_u64().unwrap_or(1) as usize,
             "maxRows" => {
@@ -536,7 +610,10 @@ impl CustomElement for TextEditorElement {
                     .unwrap_or(if self.multiline { 10 } else { 1 })
                     as usize
             }
-            "theme" => self.theme = Theme::from_prop(Some(&value)),
+            "theme" => {
+                self.theme = Theme::from_prop(Some(&value));
+                self.theme_generation += 1;
+            }
             _ => {}
         }
     }
@@ -548,7 +625,15 @@ impl CustomElement for TextEditorElement {
             "readOnly",
             "minRows",
             "maxRows",
+            "interceptKeys",
+            "secure",
             "theme",
+            "codeEditor",
+            "softWrap",
+            "showLineNumbers",
+            "syntaxDocument",
+            "syntaxRevision",
+            "revealLine",
         ]
     }
 
@@ -560,12 +645,14 @@ impl CustomElement for TextEditorElement {
 
     fn destroy(&mut self) {
         self.state = None;
+        self.key_interceptor = None;
     }
 }
 
 #[derive(Clone)]
 struct EditSnapshot {
     content: String,
+    decorations: Vec<InputDecoration>,
     selected_range: Range<usize>,
     selection_reversed: bool,
 }
@@ -649,9 +736,14 @@ struct TextEditorState {
     emits_change: bool,
     emits_submit: bool,
     emits_key_down: bool,
+    intercept_keys: Vec<String>,
     emits_key_up: bool,
+    secure: bool,
+    secure_session: crate::secure_input::Session,
+    secure_subscriptions: Vec<gpui::Subscription>,
     focus_handle: FocusHandle,
     content: String,
+    decorations: Vec<InputDecoration>,
     placeholder: SharedString,
     multiline: bool,
     read_only: bool,
@@ -682,9 +774,27 @@ struct TextEditorState {
     undo_stack: VecDeque<EditSnapshot>,
     redo_stack: Vec<EditSnapshot>,
     last_edit: Option<LastEdit>,
+    code: CodeEditor,
+    /// #215: this editor's claim on the selection mirror (input_api.rs) and
+    /// what it last published there; unused on macOS.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    mirror_owner: u64,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    mirrored: Option<(Range<usize>, bool, bool, usize)>,
 }
 
+include!("../input_api.rs");
+include!("../input_decorations.rs");
+include!("../code_editor.rs");
+
 impl TextEditorState {
+    fn update_secure_input(&mut self, window: &Window) {
+        self.secure_session.set(self.secure && self.focus_handle.is_focused(window) && window.is_window_active());
+    }
+    fn display_content(&self) -> String {
+        if self.secure { crate::secure_input::mask(&self.content) } else { self.content.clone() }
+    }
+
     fn reset_blink(&mut self, cx: &Context<Self>) {
         self.blink_anchor = cx.background_executor().now();
     }
@@ -711,6 +821,7 @@ impl TextEditorState {
     fn snapshot(&self) -> EditSnapshot {
         EditSnapshot {
             content: self.content.clone(),
+            decorations: self.decorations.clone(),
             selected_range: self.selected_range.clone(),
             selection_reversed: self.selection_reversed,
         }
@@ -733,6 +844,7 @@ impl TextEditorState {
         if self.content == value {
             return;
         }
+        self.decorations.clear();
         self.content = value;
         let end = self.content.len();
         self.selected_range = end..end;
@@ -754,8 +866,10 @@ impl TextEditorState {
             while self.pending_values.len() > 32 {
                 self.pending_values.pop_front();
             }
+            let selection = self.publish_selection();
             emit_event_full(&self.callback, self.element_id, "change", |payload| {
                 payload.value = Some(self.content.clone());
+                payload.selection = selection;
             });
         }
     }
@@ -769,6 +883,7 @@ impl TextEditorState {
     }
 
     fn restore(&mut self, snapshot: EditSnapshot, cx: &mut Context<Self>) {
+        self.decorations = snapshot.decorations;
         self.content = snapshot.content;
         self.selected_range = snapshot.selected_range;
         self.selection_reversed = snapshot.selection_reversed;
@@ -807,7 +922,7 @@ impl TextEditorState {
     }
 
     fn move_to(&mut self, offset: usize, cx: &mut Context<Self>) {
-        let offset = offset.min(self.content.len());
+        let offset = self.snap_atom(offset.min(self.content.len()), offset >= self.cursor_offset());
         self.selected_range = offset..offset;
         self.selection_reversed = false;
         self.follow_cursor = true;
@@ -816,7 +931,7 @@ impl TextEditorState {
     }
 
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
-        let offset = offset.min(self.content.len());
+        let offset = self.snap_atom(offset.min(self.content.len()), offset >= self.cursor_offset());
         if self.selection_reversed {
             self.selected_range.start = offset;
         } else {
@@ -1089,6 +1204,7 @@ impl TextEditorState {
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        if self.secure { return; }
         if !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
@@ -1097,6 +1213,7 @@ impl TextEditorState {
     }
 
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
+        if self.secure { return; }
         if self.read_only || self.selected_range.is_empty() {
             return;
         }
@@ -1160,6 +1277,7 @@ impl TextEditorState {
     }
 
     fn point_for_index(&self, index: usize) -> Option<Point<Pixels>> {
+        let index = if self.secure { crate::secure_input::display_index(&self.content, index) } else { index };
         for (line_index, line) in self.last_lines.iter().enumerate() {
             let line_start = *self.line_starts.get(line_index)?;
             if index < line_start || index > line_start + line.len() {
@@ -1190,7 +1308,7 @@ impl TextEditorState {
                 let index = line
                     .closest_index_for_position(local, self.line_height)
                     .unwrap_or_else(|index| index);
-                return (line_start + index).min(self.content.len());
+                return if self.secure { crate::secure_input::content_index(&self.content, line_start + index) } else { (line_start + index).min(self.content.len()) };
             }
             y -= height;
         }
@@ -1333,9 +1451,12 @@ impl TextEditorState {
     fn on_scroll_wheel(
         &mut self,
         event: &ScrollWheelEvent,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.code_scroll_wheel(event, cx) {
+            return;
+        }
         let Some(bounds) = self.last_bounds else {
             return;
         };
@@ -1346,6 +1467,12 @@ impl TextEditorState {
         }
         let delta = f32::from(event.delta.pixel_delta(self.line_height).y);
         let next = (self.scroll_top - delta).clamp(0.0, max_scroll);
+        // Wheel latching (GPUI `scroll_latch.rs`): a gesture that starts while the field can move scrolls only the field,
+        // to its end and past it; one that starts at its end goes on to the scroller behind (the transcript).
+        let latch_key = self as *const Self as usize;
+        if !window.latch_scroll(latch_key, gpui::point(px(0.), px(delta)), next != self.scroll_top) {
+            return;
+        }
         if next == self.scroll_top {
             if delta != 0.0 {
                 cx.stop_propagation();
@@ -1396,7 +1523,7 @@ impl TextEditorState {
         let (display, is_placeholder) = if self.content.is_empty() {
             (self.placeholder.clone(), true)
         } else {
-            (SharedString::from(self.content.clone()), false)
+            (SharedString::from(self.display_content()), false)
         };
         let rem_size = window.rem_size();
         let font_size = style.font_size.to_pixels(rem_size);
@@ -1422,7 +1549,12 @@ impl TextEditorState {
             }),
             strikethrough: None,
         };
-        let runs = match self.marked_range.as_ref() {
+        let display_marked = self.marked_range.as_ref().map(|range| {
+            if self.secure {
+                crate::secure_input::display_index(&self.content, range.start)..crate::secure_input::display_index(&self.content, range.end)
+            } else { range.clone() }
+        });
+        let runs = match display_marked.as_ref() {
             Some(marked) if !is_placeholder => vec![
                 run(marked.start, false),
                 run(marked.len(), true),
@@ -1433,12 +1565,19 @@ impl TextEditorState {
             .collect(),
             _ => vec![run(display.len(), false)],
         };
-        let wrap_width = self.multiline.then_some(width);
+        let code_runs = !is_placeholder && self.code_runs(style, color);
+        let runs = if code_runs {
+            std::mem::take(&mut self.code.runs.as_mut().unwrap().runs)
+        } else if !is_placeholder && !self.secure { self.decorated_runs(style, color) } else { runs };
+        let wrap_width = self.code_wrap_width(width, style, font_size, window);
         let lines = window
             .text_system()
             .shape_text(display, font_size, &runs, wrap_width, None)
             .map(|lines| lines.into_vec())
             .unwrap_or_default();
+        if code_runs {
+            if let Some(cache) = self.code.runs.as_mut() { cache.runs = runs; }
+        }
         let mut line_starts = Vec::with_capacity(lines.len());
         let mut offset = 0;
         for line in &lines {
@@ -1474,7 +1613,7 @@ impl TextEditorState {
                 {
                     self.scroll_top = cursor_top + f32::from(self.line_height) - viewport_height;
                 }
-                if !self.multiline {
+                if !self.multiline || self.code_scrolls_x() {
                     let cursor_left = f32::from(cursor.x);
                     if cursor_left < self.scroll_left {
                         self.scroll_left = cursor_left;
@@ -1487,7 +1626,7 @@ impl TextEditorState {
         self.scroll_top = self
             .scroll_top
             .clamp(0.0, (self.content_height - viewport_height).max(0.0));
-        self.scroll_left = if self.multiline {
+        self.scroll_left = if self.multiline && !self.code_scrolls_x() {
             0.0
         } else {
             self.scroll_left
@@ -1547,6 +1686,7 @@ impl EntityInputHandler for TextEditorState {
             .map(|range| self.range_from_utf16(range))
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
+        let range = if self.marked_range.is_none() { self.expand_atoms(range) } else { range };
         let replacement = if self.multiline {
             new_text.to_string()
         } else {
@@ -1555,6 +1695,7 @@ impl EntityInputHandler for TextEditorState {
         if self.marked_range.is_none() {
             self.record_edit(&range, &replacement, cx.background_executor().now());
         }
+        self.rebase_decorations(&range, replacement.len());
         self.content =
             self.content[..range.start].to_owned() + &replacement + &self.content[range.end..];
         let cursor = range.start + replacement.len();
@@ -1589,11 +1730,13 @@ impl EntityInputHandler for TextEditorState {
             self.redo_stack.clear();
             self.last_edit = None;
         }
+        let range = if self.marked_range.is_none() { self.expand_atoms(range) } else { range };
         let replacement = if self.multiline {
             new_text.to_string()
         } else {
             single_line_text(new_text)
         };
+        self.rebase_decorations(&range, replacement.len());
         self.content =
             self.content[..range.start].to_owned() + &replacement + &self.content[range.end..];
         self.marked_range =
@@ -1662,9 +1805,13 @@ impl EntityInputHandler for TextEditorState {
 
 impl gpui::Render for TextEditorState {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.publish_moved_selection();
         let key_down_callback = self.callback.clone();
         let key_up_callback = self.callback.clone();
         let element_id = self.element_id;
+        // #215: key events carry the selection as of the key (off macOS).
+        let key_down_editor = cx.entity().downgrade();
+        let key_up_editor = key_down_editor.clone();
         div()
             .key_context(if !self.multiline {
                 INPUT_KEY_CONTEXT
@@ -1714,23 +1861,28 @@ impl gpui::Render for TextEditorState {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
             .when(self.emits_key_down, move |editor| {
-                editor.on_key_down(move |event, _window, _cx| {
-                    emit_key_event(
+                editor.on_key_down(move |event, _window, cx| {
+                    if crate::key_intercept::replaying() { return; }
+                    let selection = key_down_editor.update(cx, |state, _| state.publish_selection()).ok().flatten();
+                    emit_key_event_with_selection(
                         &key_down_callback,
                         element_id,
                         "keyDown",
                         &event.keystroke,
                         Some(event.is_held),
+                        selection,
                     );
                 })
             })
             .when(self.emits_key_up, move |editor| {
-                editor.on_key_up(move |event, _window, _cx| {
-                    emit_key_event(&key_up_callback, element_id, "keyUp", &event.keystroke, None);
+                editor.on_key_up(move |event, _window, cx| {
+                    let selection = key_up_editor.update(cx, |state, _| state.publish_selection()).ok().flatten();
+                    emit_key_event_with_selection(&key_up_callback, element_id, "keyUp", &event.keystroke, None, selection);
                 })
             })
             .w_full()
             .min_w_0()
+            .when(self.code.props.enabled, |editor| editor.h_full())
             .child(EditorTextElement {
                 input: cx.entity(),
                 min_rows: self.min_rows,
@@ -1767,10 +1919,14 @@ impl gpui::Element for EditorTextElement {
         _: Option<&GlobalElementId>,
         _: Option<&gpui::InspectorElementId>,
         window: &mut Window,
-        _: &mut App,
+        cx: &mut App,
     ) -> (LayoutId, ()) {
         let mut style = Style::default();
         style.size.width = relative(1.0).into();
+        let code = self.input.read(cx).code.props.enabled;
+        if code {
+            style.size.height = relative(1.0).into();
+        }
         let input = self.input.clone();
         let text_style = window.text_style();
         let min_rows = self.min_rows;
@@ -1781,12 +1937,12 @@ impl gpui::Element for EditorTextElement {
                 _ => px(320.0),
             });
             let (content_height, line_height) = input.update(cx, |input, _| {
-                let content_height = input.layout_text(width, &text_style, window);
+                let content_height = if code { f32::from(text_style.line_height_in_pixels(window.rem_size())) } else { input.layout_text(width, &text_style, window) };
                 (content_height, f32::from(input.line_height))
             });
             let height =
                 content_height.clamp(min_rows as f32 * line_height, max_rows as f32 * line_height);
-            size(width, px(height))
+            size(width, if code { known.height.unwrap_or(px(height)) } else { px(height) })
         });
         (layout, ())
     }
@@ -1797,10 +1953,13 @@ impl gpui::Element for EditorTextElement {
         _: Option<&gpui::InspectorElementId>,
         bounds: Bounds<Pixels>,
         _: &mut (),
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut App,
     ) -> EditorPrepaint {
+        self.input.update(cx, |input, _| input.code_prepare(bounds.size.width, window));
+        let bounds = self.input.read(cx).code_text_bounds(bounds);
         self.input.update(cx, |input, _| {
+            input.code_apply_reveal();
             input.last_bounds = Some(bounds);
             input.clamp_scroll(f32::from(bounds.size.width), f32::from(bounds.size.height));
         });
@@ -1886,7 +2045,12 @@ impl gpui::Element for EditorTextElement {
                 input.update(cx, |input, cx| input.on_mouse_move(event, cx));
             }
         });
-        window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+        let full_bounds = bounds;
+        let bounds = self.input.read(cx).code_text_bounds(bounds);
+        let gutter = self.input.read(cx).code_gutter_rows(full_bounds);
+        paint_code_gutter(gutter, full_bounds, window, cx);
+        window.with_content_mask(Some(gpui::ContentMask { bounds, ..Default::default() }), |window| {
+            self.input.read(cx).paint_decoration_backgrounds(bounds, window);
             for quad in prepaint.selection.drain(..) {
                 window.paint_quad(quad);
             }
@@ -1895,7 +2059,7 @@ impl gpui::Element for EditorTextElement {
                     let display = if input.content.is_empty() {
                         input.placeholder.clone()
                     } else {
-                        input.content.clone().into()
+                        input.display_content().into()
                     };
                     (
                         std::mem::take(&mut input.last_lines),
@@ -1909,6 +2073,13 @@ impl gpui::Element for EditorTextElement {
             let mut y = bounds.top() - px(scroll_top);
             for line in &lines {
                 let height = line.size(line_height).height;
+                if y + height < bounds.top() {
+                    y += height;
+                    continue;
+                }
+                if y > bounds.bottom() {
+                    break;
+                }
                 line.paint(
                     point(bounds.left() - px(scroll_left), y),
                     line_height,
@@ -2193,6 +2364,7 @@ mod tests {
                 &mut history,
                 EditSnapshot {
                     content: index.to_string(),
+                    decorations: Vec::new(),
                     selected_range: index..index,
                     selection_reversed: false,
                 },

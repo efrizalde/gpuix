@@ -19,6 +19,7 @@ pub mod diff;
 pub mod img;
 pub mod input;
 pub mod markdown;
+pub mod websurface;
 
 // ── Render context ───────────────────────────────────────────────────
 
@@ -128,7 +129,7 @@ pub(crate) fn custom_surface(
     {
         el = el.relative();
     }
-    el = crate::automation::track_host_bounds(el, ctx.id, None, None);
+    el = crate::automation::track_host_bounds(el, ctx.id, crate::renderer::selection_start_flag(ctx.style), None);
     el = crate::accessibility::apply_accessibility(el, ctx.props, None);
     wire_standard_events(el, ctx)
 }
@@ -206,6 +207,8 @@ pub(crate) fn wire_standard_events<E: gpui::StatefulInteractiveElement>(
 ///   3. Each GPUI frame calls render() → returns AnyElement
 ///   4. React unmounts → destroy() for cleanup
 pub trait CustomElement: 'static {
+    fn translate_subtree(&mut self,_delta:gpui::Point<gpui::Pixels>,_cx:&mut gpui::Context<crate::renderer::GpuixView>) {}
+
     /// Build GPUI elements for this frame.
     /// Called on every GPUI render cycle (immediate mode).
     fn render(
@@ -226,6 +229,11 @@ pub trait CustomElement: 'static {
 
     /// Clean up resources (GPUI entities, subscriptions, etc.)
     fn destroy(&mut self);
+
+    /// The exact live scroll anchor for a custom element backed by a GPUI list.
+    fn virtual_list_state(&self) -> Option<gpui::ListState> {
+        None
+    }
 
     /// Current live GPU image on `<img>`, if any.
     fn live_image(&self) -> Option<std::sync::Arc<gpui::RenderImage>> {
@@ -324,6 +332,8 @@ impl CustomElementRegistry {
         registry.register(Box::new(code::CodeFactory));
         registry.register(Box::new(diff::DiffFactory));
         registry.register(Box::new(markdown::MarkdownFactory));
+        registry.register(Box::new(websurface::WebSurfaceFactory));
+        registry.register(Box::new(crate::rich_editor::RichEditorFactory));
         registry
     }
 
@@ -384,7 +394,12 @@ impl CustomElementRegistry {
             events: &filtered,
             ..ctx
         };
-        entry.element.render(ctx, window, cx)
+        let id = ctx.id;
+        let rendered = entry.element.render(ctx, window, cx);
+        // Cached islands can build after the root synced its registries. Publish
+        // here too, after the adapter has reset measurements for new props.
+        crate::renderer::sync_custom_list_state(id, entry.element.virtual_list_state());
+        rendered
     }
 
     /// Store a decoded image on an `<img>` host node, creating the adapter if needed.
@@ -399,9 +414,20 @@ impl CustomElementRegistry {
         Ok(entry.element.replace_live_image(image))
     }
 
+    pub(crate) fn virtual_list_state(&self, id: u64) -> Option<gpui::ListState> {
+        self.instances.get(&id)?.element.virtual_list_state()
+    }
+
+    pub(crate) fn virtual_list_states(&self) -> impl Iterator<Item = (u64, gpui::ListState)> + '_ {
+        self.instances.iter().filter_map(|(&id, entry)| {
+            entry.element.virtual_list_state().map(|state| (id, state))
+        })
+    }
+
     /// Called when React destroys an element.
     pub fn destroy(&mut self, id: u64) {
         if let Some(mut entry) = self.instances.remove(&id) {
+            crate::renderer::sync_custom_list_state(id, None);
             entry.element.destroy();
         }
     }
@@ -432,6 +458,7 @@ impl CustomElementRegistry {
             {
                 window.drop_image(image).ok();
             }
+            crate::renderer::sync_custom_list_state(id, None);
             entry.element.destroy();
         }
     }
@@ -564,5 +591,11 @@ mod tests {
         assert!(registry.get_or_create(42, "first").is_some());
         assert!(registry.get_or_create(42, "second").is_some());
         assert_eq!(destroyed.get(), 1);
+    }
+}
+
+impl CustomElementRegistry {
+    pub(crate) fn translate_subtrees(&mut self,deltas:&std::collections::HashMap<u64,gpui::Point<gpui::Pixels>>,cx:&mut gpui::Context<crate::renderer::GpuixView>){
+        for (id,delta) in deltas {if let Some(entry)=self.instances.get_mut(id){entry.element.translate_subtree(*delta,cx);}}
     }
 }

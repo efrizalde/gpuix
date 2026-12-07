@@ -19,12 +19,14 @@ use gpui::{
 };
 use web_time::Instant;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct ElementBounds {
     pub x: f64,
     pub y: f64,
     pub width: f64,
     pub height: f64,
+    pub clip: Option<[f64; 4]>,
+    pub rounded_clips: Option<std::sync::Arc<Vec<[f32;8]>>>,
 }
 
 impl ElementBounds {
@@ -34,6 +36,7 @@ impl ElementBounds {
             y: f64::from(f32::from(bounds.origin.y)),
             width: f64::from(f32::from(bounds.size.width)),
             height: f64::from(f32::from(bounds.size.height)),
+            clip: None, rounded_clips: None,
         }
     }
 }
@@ -52,6 +55,7 @@ pub fn bounds_frame_reset() -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |_, _, _, _| {
+            SUBTREE_BOUNDS.with(|map|BOUNDS.with(|bounds|map.borrow_mut().retain(|id,_|bounds.borrow().contains_key(id))));
             BOUNDS.with(|cell| cell.borrow_mut().clear());
         },
     )
@@ -67,7 +71,7 @@ pub fn bounds_frame_reset() -> impl IntoElement {
 /// move the layout box: the wrapper would become the flex item and the image
 /// would lose intrinsic sizing and corner clipping.
 pub fn track_own_bounds<E: gpui::InteractiveElement>(el: E, id: u64) -> E {
-    el.on_painted(move |bounds, _, _| record_bounds(id, bounds))
+    el.on_painted(move |bounds, window, _| record_clipped_bounds(id, bounds, window))
 }
 
 /// Record a host element's painted box, and its selection-start region, for
@@ -96,10 +100,10 @@ pub fn track_host_bounds<E>(
 where
     E: gpui::InteractiveElement,
 {
-    el.on_painted(move |bounds, _, cx| {
-        record_bounds(id, bounds);
+    el.on_painted(move |bounds, window, cx| {
+        record_clipped_bounds(id, bounds, window);
         if let Some(selectable) = selection_start {
-            crate::text::record_start_region(bounds, selectable);
+            crate::text::record_start_region(bounds, selectable,window.subtree_geometry());
         }
         if let Some(report) = &report {
             report(bounds, cx);
@@ -111,6 +115,17 @@ where
 /// is how `onLayout` and `onScrollChange` see what the frame produced.
 pub type PaintReporter = Rc<dyn Fn(Bounds<Pixels>, &mut App)>;
 
+fn record_clipped_bounds(id: u64, bounds: Bounds<Pixels>, window: &Window) {
+    SUBTREE_BOUNDS.with(|map| {let mut map=map.borrow_mut(); if let Some(geometry)=window.subtree_geometry(){map.insert(id,geometry);}else{map.remove(&id);}});
+    let clipped = bounds.intersect(&window.content_mask().bounds).intersect(&Bounds { origin: point(px(0.), px(0.)), size: window.viewport_size() });
+    let mut value = ElementBounds::from_gpui(bounds);
+    value.rounded_clips = window.rounded_content_masks();
+    if clipped.size.width > px(0.) && clipped.size.height > px(0.) {
+        let b = ElementBounds::from_gpui(clipped);
+        value.clip = Some([b.x, b.y, b.width, b.height]);
+    }
+    BOUNDS.with(|cell| { cell.borrow_mut().insert(id, value); });
+}
 pub fn record_bounds(id: u64, bounds: Bounds<Pixels>) {
     BOUNDS.with(|cell| {
         cell.borrow_mut()
@@ -118,8 +133,15 @@ pub fn record_bounds(id: u64, bounds: Bounds<Pixels>) {
     });
 }
 
+/// Koko patch: re-record a reused cached island's element bounds.
+pub fn insert_bounds(id: u64, bounds: ElementBounds) {
+    BOUNDS.with(|cell| {
+        cell.borrow_mut().insert(id, bounds);
+    });
+}
+
 pub fn get_bounds(id: u64) -> Option<ElementBounds> {
-    BOUNDS.with(|cell| cell.borrow().get(&id).copied())
+    BOUNDS.with(|cell| cell.borrow().get(&id).cloned())
 }
 
 pub fn all_bounds() -> HashMap<u64, ElementBounds> {
@@ -129,10 +151,10 @@ pub fn all_bounds() -> HashMap<u64, ElementBounds> {
 pub fn bounds_tracker(id: u64, selection_start: Option<bool>) -> impl IntoElement {
     canvas(
         |bounds, _, _| bounds,
-        move |bounds, _, _, _| {
-            record_bounds(id, bounds);
+        move |bounds, _, window, _| {
+            record_clipped_bounds(id, bounds, window);
             if let Some(selectable) = selection_start {
-                crate::text::record_start_region(bounds, selectable);
+                crate::text::record_start_region(bounds, selectable,window.subtree_geometry());
             }
         },
     )
@@ -405,6 +427,18 @@ pub fn dispatch_mouse_move(
     );
 }
 
+/// A scroll phase name from automation (`simulateScrollPhase`), shared by the
+/// app renderer and the headless test renderer.
+pub fn parse_scroll_phase(phase: &str) -> Option<gpui::TouchPhase> {
+    match phase {
+        "started" => Some(gpui::TouchPhase::Started),
+        "moved" => Some(gpui::TouchPhase::Moved),
+        "ended" => Some(gpui::TouchPhase::Ended),
+        "cancelled" => Some(gpui::TouchPhase::Cancelled),
+        _ => None,
+    }
+}
+
 pub fn dispatch_scroll_wheel(
     window: &mut Window,
     cx: &mut App,
@@ -445,3 +479,5 @@ mod tests {
         );
     }
 }
+
+include!("subtree_bounds.rs");

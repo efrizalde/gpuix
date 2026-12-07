@@ -62,6 +62,14 @@ percent-encoding = "2"
 time = { version = "0.3", features = ["parsing", "formatting"] }
 url = { version = "2", features = ["serde"] }
 
+# `systemNotificationStatus` asks the notification daemon for its information
+# (the same crate, version and features GPUI's Linux platform posts with).
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
+notify-rust = "=4.18.0"
+# Koko WP10: `<websurface>` uploads web frames into textures on GPUI's own device (`Window::gpu_context`), so this
+# must be the same wgpu crate gpui_wgpu uses (the downcast compares types).
+wgpu = { version = "29.0.4", default-features = false }
+
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
 napi = { version = "3.12.7", features = ["napi8", "serde-json"] }
 napi-derive = "3.6.8"
@@ -82,8 +90,12 @@ web-sys = { version = "0.3", features = ["Navigator", "Window"] }
 # macOS text/graphics deps - pinned to avoid core-graphics version conflicts
 # core-text 21.1.0 uses core-graphics 0.25 which conflicts with font-kit's core-graphics 0.24
 [target.'cfg(target_os = "macos")'.dependencies]
+mimalloc = { version = "=0.1.52", default-features = false }
+libmimalloc-sys = { version = "=0.1.49", default-features = false, features = ["extended"] }
 core-text = "=21.0.0"
 core-graphics = "=0.24.0"
+# Koko: `ui_zoom.rs` reads NSApp.currentEvent (already in the lock through gpui_macos).
+objc = "=0.2.7"
 tar = "0.4"
 flate2 = "1"
 # Production uses the embedded AppKit loop; tests use the native Metal renderer.
@@ -96,7 +108,10 @@ gpui_terminal = { path = "../gpui-terminal" }
 # Same crate GPUI uses. A .node cannot ship an exe manifest, so Windows DPI
 # awareness is set at runtime in renderer.rs instead of via windows-manifest.
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_HiDpi"] }
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_HiDpi", "Win32_System_WinRT", "UI_Notifications", "Win32_Graphics_Dwm", "Win32_UI_WindowsAndMessaging"] }
+# `getPlatformInfo` reads the window's own DPI from its HWND;
+# `systemNotificationStatus` reads the toast notifier's setting (WP5).
+raw-window-handle = "0.6"
 
 [features]
 # test-support is default so published binaries include TestGpuixRenderer,
@@ -140,3 +155,6 @@ opt-level = 3
 
 [profile.dev.package.miniz_oxide]
 opt-level = 3
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui_linux = { path = "../../zed/crates/gpui_linux" }

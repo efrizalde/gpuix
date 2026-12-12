@@ -461,8 +461,8 @@ impl CustomElement for TextEditorElement {
                 let captured = state.update(cx, |state, _| {
                     (state.emits_key_down && state.marked_range.is_none()
                         && state.focus_handle.is_focused(window)
-                        && (state.intercept_keys.contains(&event.keystroke.key) || crate::key_intercept::pending()))
-                    .then(|| (state.element_id, state.focus_handle.clone(), state.intercept_keys.contains(&event.keystroke.key), state.publish_selection()))
+                        && (crate::key_intercept::intercepts(&state.intercept_keys, &event.keystroke) || crate::key_intercept::pending()))
+                    .then(|| (state.element_id, state.focus_handle.clone(), crate::key_intercept::intercepts(&state.intercept_keys, &event.keystroke), state.publish_selection()))
                 });
                 if let Some((id, focus, cancellable, selection)) = captured {
                     crate::key_intercept::capture(id, focus, cancellable, selection, window, cx);

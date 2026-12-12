@@ -698,12 +698,12 @@ impl CustomElement for RichEditorElement {
                 if state.emits_key_down
                     && state.core.marked.is_none()
                     && state.focus_handle.is_focused(window)
-                    && (state.intercept_keys.contains(&event.keystroke.key) || crate::key_intercept::pending())
+                    && (crate::key_intercept::intercepts(&state.intercept_keys, &event.keystroke) || crate::key_intercept::pending())
                 {
                     crate::key_intercept::capture(
                         state.element_id,
                         state.focus_handle.clone(),
-                        state.intercept_keys.contains(&event.keystroke.key),
+                        crate::key_intercept::intercepts(&state.intercept_keys, &event.keystroke),
                         // Rich documents report their selection through their own API, not getInputSelection.
                         None,
                         window,

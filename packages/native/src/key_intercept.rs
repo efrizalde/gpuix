@@ -34,6 +34,46 @@ pub(crate) fn keys_queued() -> bool {
 fn count_queued(pending: &VecDeque<Pending>) {
     QUEUED.store(pending.len(), std::sync::atomic::Ordering::Release);
 }
+/// Whether this keystroke matches an `interceptKeys` entry. A bare key name (`"c"`, `"backspace"`) matches that key
+/// with any modifiers, as before. A chord (`"mod+c"`, `"ctrl+y"`, `"shift+tab"`) matches only while every modifier it
+/// names is held (others may be held too, so `"mod+z"` also takes the redo chord with shift): an input that handles
+/// copy, undo or paste itself no longer makes the plain letter wait on JS before it is typed. `mod` is Cmd or Ctrl
+/// (JS checks `cmd || ctrl` for these chords on every OS); `cmd`/`meta` is GPUI's `platform` modifier.
+pub(crate) fn intercepts(keys: &[String], keystroke: &gpui::Keystroke) -> bool {
+    let m = &keystroke.modifiers;
+    let held = Held { control: m.control, alt: m.alt, shift: m.shift, platform: m.platform };
+    keys.iter().any(|entry| entry_matches(entry, &keystroke.key, held))
+}
+#[derive(Clone, Copy, Default)]
+struct Held {
+    control: bool,
+    alt: bool,
+    shift: bool,
+    platform: bool,
+}
+fn entry_matches(entry: &str, key: &str, held: Held) -> bool {
+    if entry == key {
+        return true;
+    }
+    // `mod++` names the `+` key itself.
+    let (modifiers, name) = match entry.strip_suffix("++") {
+        Some(modifiers) => (modifiers, "+"),
+        None => match entry.rsplit_once('+') {
+            Some(split) => split,
+            None => return false,
+        },
+    };
+    name == key
+        && !modifiers.is_empty()
+        && modifiers.split('+').all(|modifier| match modifier {
+            "mod" => held.control || held.platform,
+            "ctrl" | "control" => held.control,
+            "cmd" | "meta" | "platform" => held.platform,
+            "alt" | "option" => held.alt,
+            "shift" => held.shift,
+            _ => false,
+        })
+}
 pub(crate) fn replaying() -> bool {
     REPLAY.with(Cell::get)
 }
@@ -132,5 +172,44 @@ pub(crate) fn resolve(token: u32, prevented: bool, window: &mut Window, cx: &mut
             crate::custom_elements::input::publish_input_selection(item.id, cx);
         }
         PENDING.with(|pending| count_queued(&pending.borrow()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Held, entry_matches};
+
+    const NONE: Held = Held { control: false, alt: false, shift: false, platform: false };
+    const CTRL: Held = Held { control: true, ..NONE };
+    const CMD: Held = Held { platform: true, ..NONE };
+
+    #[test]
+    fn a_bare_name_matches_the_key_with_any_modifiers() {
+        assert!(entry_matches("c", "c", NONE));
+        assert!(entry_matches("c", "c", CMD));
+        assert!(entry_matches("backspace", "backspace", NONE));
+        assert!(!entry_matches("c", "v", CMD));
+    }
+
+    #[test]
+    fn a_chord_matches_only_while_its_modifiers_are_held() {
+        assert!(!entry_matches("mod+c", "c", NONE));
+        assert!(entry_matches("mod+c", "c", CMD));
+        assert!(entry_matches("mod+c", "c", CTRL));
+        assert!(entry_matches("mod+z", "z", Held { shift: true, ..CMD }));
+        assert!(!entry_matches("ctrl+y", "y", CMD));
+        assert!(entry_matches("ctrl+y", "y", CTRL));
+        assert!(!entry_matches("mod+shift+v", "v", CMD));
+        assert!(entry_matches("mod+shift+v", "v", Held { shift: true, ..CTRL }));
+        assert!(!entry_matches("mod+c", "x", CMD));
+    }
+
+    #[test]
+    fn the_plus_key_and_unknown_modifiers() {
+        assert!(entry_matches("+", "+", NONE));
+        assert!(entry_matches("mod++", "+", CMD));
+        assert!(!entry_matches("mod++", "+", NONE));
+        assert!(!entry_matches("hyper+c", "c", CMD));
+        assert!(!entry_matches("+c", "c", CMD));
     }
 }

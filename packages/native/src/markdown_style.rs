@@ -67,13 +67,15 @@ pub struct LinkIcon {
     pub text_color: Option<String>,
     pub weight: Option<f32>,
 }
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct StreamStyle {
     pub caret: bool,
     pub caret_color: Option<String>,
     /// The blink phase, driven by the app: nothing is drawn while false.
     pub caret_visible: bool,
+    /// When true, native wall-clock time toggles the caret on 500 ms intervals without JS re-renders.
+    pub caret_blink: bool,
     /// Birth times (epoch ms) of the newest words, oldest first.
     pub born: Vec<f64>,
     pub fade_ms: Option<f32>,

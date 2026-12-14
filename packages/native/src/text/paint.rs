@@ -703,9 +703,9 @@ fn register_down_listener(window: &mut Window, selection: &SharedSelection) {
                     sel.begin_with_span(&key, &text, 0..text.len());
                 }
                 // A tap must not select or blur. iOS uses that gesture to
-                // scroll or to focus an input; the first dragging move
+                // scroll or to focus an input; dragging past 4 px
                 // promotes this press into a real selection.
-                _ => sel.arm(&key, ix),
+                _ => sel.arm_at(&key, ix, Some((f32::from(e.position.x), f32::from(e.position.y)))),
             }
         } else if sel.is_active() || sel.is_pending() {
             sel.clear();
@@ -740,7 +740,14 @@ fn register_drag_listeners(
         if phase != DispatchPhase::Bubble || !event.dragging() {
             return;
         }
-        if move_selection.lock().promote_pending() {
+        let pos = (f32::from(event.position.x), f32::from(event.position.y));
+        let mut sel = move_selection.lock();
+        if sel.is_pending() && !sel.should_promote(pos) {
+            return;
+        }
+        let promoted = sel.promote_pending();
+        drop(sel);
+        if promoted {
             window.blur();
         }
         if update_drag_at(&move_selection, event.position) {

@@ -81,7 +81,7 @@ pub fn render_document(
             context.next_sub = meta.bases[index];
             context.text_total = *meta.texts.last().unwrap();
             context.text_seen = meta.texts[index];
-            context.stream_final = context.theme.markdown.stream.is_some() && meta.final_text;
+            context.stream_final = context.stream.is_some() && meta.final_text && index + 1 == document.blocks.len();
             context.document_node = Some(DocumentNode { document: document.clone(), top: index, path: Vec::new() });
             render_block(&document.blocks[index], &mut context, window)
         }),

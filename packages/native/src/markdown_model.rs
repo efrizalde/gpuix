@@ -9,6 +9,45 @@ pub struct Parsed {
     pub parsed_bytes: usize,
     pub references: Vec<ReferenceDefinition>,
 }
+fn has_ref_def_candidate(source: &str) -> bool {
+    if !source.contains("]:") {
+        return false;
+    }
+    let mut fence: Option<(char, usize)> = None;
+    for raw in source.split('\n') {
+        let line = raw.trim_end_matches('\r');
+        let trimmed = line.trim_start();
+        let leading = line.len() - trimmed.len();
+        if leading <= 3 {
+            let mut quote_rest = trimmed;
+            while let Some(rest) = quote_rest.strip_prefix('>') {
+                quote_rest = rest.trim_start();
+            }
+            let marker_char = quote_rest.chars().next();
+            if matches!(marker_char, Some('`' | '~')) {
+                let ch = marker_char.unwrap();
+                let run = quote_rest.bytes().take_while(|&b| b == ch as u8).count();
+                if run >= 3 {
+                    let after = &quote_rest[run..];
+                    if let Some((f_ch, f_len)) = fence {
+                        if f_ch == ch && run >= f_len && after.trim().is_empty() {
+                            fence = None;
+                            continue;
+                        }
+                    } else if !(ch == '`' && after.contains('`')) {
+                        fence = Some((ch, run));
+                        continue;
+                    }
+                }
+            }
+        }
+        if fence.is_none() && line.contains("]:") {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn parse(source: String, previous: Option<&Parsed>) -> Parsed {
     if let Some(old) = previous.filter(|old| old.source == source) {
         return Parsed {
@@ -24,8 +63,8 @@ pub fn parse(source: String, previous: Option<&Parsed>) -> Parsed {
     let mut start = 0;
     if let Some(old) = previous.filter(|old| source.starts_with(&old.source)) {
         // A definition can retroactively turn an old literal into a link.
-        // Conservatively include definitions split across append boundaries.
-        if !source.contains("]:") {
+        // Conservatively include definitions outside code fences.
+        if !has_ref_def_candidate(&source) {
             let last = old.ranges.last().map_or(0, |r| r.start);
             start = old.ranges.iter().rev().find(|r| r.start < last).map_or(0, |r| r.start);
             stable_prefix = old.ranges.iter().take_while(|r| r.start < start).count();
@@ -157,6 +196,14 @@ mod tests {
         let next = parse(format!("{}\n\n[ref]: https://example.com", old.source), Some(&old));
         assert_eq!(next.stable_prefix, 0);
         assert_eq!(next.parsed_bytes, next.source.len());
+    }
+    #[test]
+    fn code_fence_brackets_colon_preserve_incremental_prefix() {
+        let base = "## Section\n\nIntro paragraph.\n\n```rust\nfn f<T>() where [T]: Clone {\n    let map = json!({\"[a]\": 1});\n}\n```\n\nFirst paragraph.\n\n";
+        let old = parse(base.into(), None);
+        let next = parse(format!("{base}Streaming tail"), Some(&old));
+        assert!(next.stable_prefix >= 2);
+        assert!(next.parsed_bytes < base.len());
     }
 }
 

@@ -78,7 +78,7 @@ impl RetainedElement {
     /// Whether the element must own a gpui focus handle: it takes text, is in the
     /// tab order, or listens for a key or focus event.
     pub fn needs_focus(&self) -> bool {
-        matches!(self.element_type.as_str(), "input" | "textarea")
+        matches!(self.element_type.as_str(), "input" | "textarea" | "rich-editor")
             || self.tab_index().is_some()
             || self.events().contains("keyDown")
             || self.events().contains("keyUp")
@@ -112,6 +112,16 @@ impl RetainedElement {
 
     fn extras_mut(&mut self) -> &mut ElementExtras {
         self.extras.get_or_insert_with(Default::default)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn events_mut(&mut self) -> &mut HashSet<String> {
+        &mut self.extras_mut().events
+    }
+
+    #[cfg(test)]
+    pub(crate) fn custom_props_mut(&mut self) -> &mut HashMap<String, serde_json::Value> {
+        &mut self.extras_mut().custom_props
     }
 
     fn release_empty_extras(&mut self) {
@@ -1214,6 +1224,8 @@ mod tests {
                     y: *y,
                     width: *width,
                     height: *height,
+                    clip: None,
+                    rounded_clips: None,
                 })
         };
         (tree, lookup)
@@ -1264,6 +1276,8 @@ mod tests {
                     y: *y,
                     width: *width,
                     height: *height,
+                    clip: None,
+                    rounded_clips: None,
                 })
         }
     }

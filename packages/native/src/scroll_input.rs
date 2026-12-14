@@ -32,7 +32,7 @@ impl Window {
         }
     }
     fn queue_scroll_input(&mut self, event: &crate::ScrollWheelEvent, cx: &mut App) -> bool {
-        if self.scroll_input.dispatching || !event.delta.precise() { return false; }
+        if self.scroll_input.dispatching { return false; }
         let Some(target) = self.scroll_input_target(event.position) else { return false; };
         if self.scroll_input.pending.as_ref().is_some_and(|old| old.target != target || old.event.modifiers != event.modifiers) {
             self.flush_scroll_input(cx);
@@ -41,9 +41,18 @@ impl Window {
         if let Some(old) = self.scroll_input.pending.as_mut() {
             // Preserve distance, ignore zero phase markers, and use the newest
             // direction on reversal (the same policy as GPUI List).
-            if let (crate::ScrollDelta::Pixels(a), crate::ScrollDelta::Pixels(b)) = (old.event.delta, event.delta) {
-                let merge = |a: Pixels, b: Pixels| if b == px(0.) {a} else if a.signum() == b.signum() {a+b} else {b};
-                old.event.delta = crate::ScrollDelta::Pixels(point(merge(a.x,b.x), merge(a.y,b.y)));
+            match (old.event.delta, event.delta) {
+                (crate::ScrollDelta::Pixels(a), crate::ScrollDelta::Pixels(b)) => {
+                    let merge = |a: Pixels, b: Pixels| if b == px(0.) {a} else if a.signum() == b.signum() {a+b} else {b};
+                    old.event.delta = crate::ScrollDelta::Pixels(point(merge(a.x,b.x), merge(a.y,b.y)));
+                }
+                (crate::ScrollDelta::Lines(a), crate::ScrollDelta::Lines(b)) => {
+                    let merge = |a: f32, b: f32| if b == 0.0 {a} else if a.signum() == b.signum() {a+b} else {b};
+                    old.event.delta = crate::ScrollDelta::Lines(point(merge(a.x,b.x), merge(a.y,b.y)));
+                }
+                _ => {
+                    old.event.delta = event.delta;
+                }
             }
             old.event.position = event.position;
             old.last = now;

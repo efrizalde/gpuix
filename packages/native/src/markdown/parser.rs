@@ -84,7 +84,10 @@ impl BlockTree {
 }
 
 fn options() -> Options {
-    Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS
+    Options::ENABLE_TABLES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_FOOTNOTES
 }
 
 /// Parse a whole source into a [`BlockTree`].
@@ -261,6 +264,26 @@ fn parse_started_block(cur: &mut Cursor) -> Vec<Block> {
                 }]
             }
         }
+        Tag::FootnoteDefinition(label) => {
+            let mut children = parse_block_sequence(cur);
+            let mut prefix_style = InlineStyle::default();
+            prefix_style.bold = true;
+            let prefix = InlineRun {
+                text: format!("[{label}]: "),
+                style: prefix_style,
+            };
+            if let Some(Block::Paragraph { runs }) = children.first_mut() {
+                runs.insert(0, prefix);
+            } else {
+                children.insert(
+                    0,
+                    Block::Paragraph {
+                        runs: vec![prefix],
+                    },
+                );
+            }
+            children
+        }
         _ => parse_block_sequence(cur),
     }
 }
@@ -382,7 +405,7 @@ fn parse_inline_event(cur: &mut Cursor, runs: &mut Vec<InlineRun>, style: &Inlin
         Event::Html(t) | Event::InlineHtml(t) => push(runs, t.into_string(), style.clone()),
         Event::TaskListMarker(done) => push(
             runs,
-            if done { "[x] ".into() } else { "[ ] ".into() },
+            if done { "☑ ".into() } else { "☐ ".into() },
             style.clone(),
         ),
         Event::FootnoteReference(t) => push(runs, format!("[{t}]"), style.clone()),
@@ -682,15 +705,33 @@ mod tests {
     }
 
     #[test]
-    fn task_list_markers_become_literal_text() {
+    fn task_list_markers_render_unicode_checkboxes() {
         let tree = parse("- [x] done\n- [ ] todo");
         let Block::List { items, .. } = &tree.blocks[0] else {
             panic!("expected a list");
         };
-        let Block::Paragraph { runs } = &items[0][0] else {
+        let Block::Paragraph { runs: first } = &items[0][0] else {
             panic!("expected a paragraph");
         };
-        assert_eq!(flat(runs), "[x] done");
+        let Block::Paragraph { runs: second } = &items[1][0] else {
+            panic!("expected a paragraph");
+        };
+        assert_eq!(flat(first), "☑ done");
+        assert_eq!(flat(second), "☐ todo");
+    }
+
+    #[test]
+    fn footnotes_parse_reference_and_labeled_definition() {
+        let tree = parse("Claim[^n1].\n\n[^n1]: Verified detail.");
+        let Block::Paragraph { runs: body } = &tree.blocks[0] else {
+            panic!("expected body paragraph");
+        };
+        assert_eq!(flat(body), "Claim[n1].");
+        let Block::Paragraph { runs: def } = &tree.blocks[1] else {
+            panic!("expected footnote definition paragraph");
+        };
+        assert_eq!(flat(def), "[n1]: Verified detail.");
+        assert!(def[0].style.bold);
     }
 
     #[test]

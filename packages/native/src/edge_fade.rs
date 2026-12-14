@@ -49,7 +49,7 @@ pub fn koko_capabilities() -> serde_json::Value {
     // `GpuixRenderer::backdrop_filter_supported`. `windowMaterials`: window backgrounds beyond opaque/blurred/transparent.
     let backdrop = cfg!(target_os = "macos") || !std::env::var("KOKO_BACKDROP_FILTER").is_ok_and(|value| value == "0");
     let window_materials: &[&str] = if cfg!(target_os = "windows") { &["mica", "mica-alt", "acrylic"] } else { &[] };
-    let capabilities = serde_json::json!({ "edgeFade": true, "backdrop": backdrop, "windowMaterials": window_materials });
+    let capabilities = serde_json::json!({ "edgeFade": true, "markdownStream": true, "extendedAria": true, "backdrop": backdrop, "windowMaterials": window_materials });
     #[cfg(target_os = "linux")]
     {
         let mut capabilities = capabilities;

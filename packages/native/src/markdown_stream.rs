@@ -2,6 +2,9 @@
 fn epoch_ms() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0)
 }
+pub(crate) fn epoch_ms_u64() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
 /// `cubic-bezier(x1, y1, x2, y2)` at progress `x` (the desktop's `--ease-smooth-out` is .22, 1, .36, 1).
 fn cubic_bezier(x1: f64, y1: f64, x2: f64, y2: f64, x: f64) -> f64 {
     let at = |t: f64, a: f64, b: f64| 3.0 * a * (1.0 - t).powi(2) * t + 3.0 * b * (1.0 - t) * t * t + t.powi(3);
@@ -96,11 +99,18 @@ fn paint_decorations(layout: &gpui::TextLayout, window: &mut Window, icons: &[(u
 }
 
 fn stream_prepare(flat: &mut FlatText, ctx: &mut MdContext) {
-    let Some(stream) = ctx.theme.markdown.stream.clone() else { return };
+    let Some(stream) = ctx.stream.as_ref().or(ctx.theme.markdown.stream.as_ref()) else { return };
     if !stream.born.is_empty() && stream_fade(flat, &stream.born, stream.fade_ms.unwrap_or(350.0) as f64) { ctx.animating = true; }
-    if stream.caret && stream.caret_visible {
-        let mut c = color(&stream.caret_color, ctx.theme.text);
-        c.a *= 0.7;
-        ctx.caret = Some(c);
+    if stream.caret {
+        let visible = if stream.caret_blink {
+            stream.caret_visible && ((epoch_ms_u64() / 500).is_multiple_of(2))
+        } else {
+            stream.caret_visible
+        };
+        if visible {
+            let mut c = color(&stream.caret_color, ctx.theme.text);
+            c.a *= 0.7;
+            ctx.caret = Some(c);
+        }
     }
 }

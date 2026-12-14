@@ -412,6 +412,7 @@ impl GpuixView {
             inherited,
             highlights: &mut self.highlights,
             paint_reports: &self.paint_reports,
+            scrollbars: &mut self.scrollbars,
             highlight_events: &mut highlight_events,
             keyboard_focus,
             island_root: Some(node_id),

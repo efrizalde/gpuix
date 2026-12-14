@@ -220,6 +220,7 @@ pub struct MdContext {
     stream_final: bool,
     animating: bool,
     caret: Option<Hsla>,
+    pub stream: Option<crate::markdown_style::StreamStyle>,
     /// Called with the URL of the link under a click. Hit testing happens per
     /// byte range inside the painted text, not per block.
     pub on_link: Option<Arc<dyn Fn(&str, Option<(f64, f64)>)>>,
@@ -235,6 +236,7 @@ impl MdContext {
         on_link: Option<Arc<dyn Fn(&str, Option<(f64, f64)>)>>,
         highlight_set: Option<Arc<crate::text::HighlightContext>>,
     ) -> Self {
+        let stream = theme.markdown.stream.clone();
         Self {
             element_id,
             selection,
@@ -251,6 +253,7 @@ impl MdContext {
             stream_final: false,
             animating: false,
             caret: None,
+            stream,
             on_link,
         }
     }
@@ -271,7 +274,7 @@ impl MdContext {
 pub fn render_tree(tree: &BlockTree, ctx: &mut MdContext, window: &Window) -> AnyElement {
     ctx.text_total = count_text(&tree.blocks);
     ctx.text_seen = 0;
-    ctx.stream_final = ctx.theme.markdown.stream.is_some() && ends_with_text(&tree.blocks);
+    ctx.stream_final = ctx.stream.is_some() && ends_with_text(&tree.blocks);
     let out = render_tree_inner(tree, ctx, window);
     // The newest words are still fading in: another frame, until they have settled.
     if ctx.animating { window.request_animation_frame(); }
@@ -419,7 +422,7 @@ fn text_element(
 ) -> AnyElement {
     use gpui::prelude::*;
 
-    if ctx.viewport.is_some() && ctx.theme.markdown.stream.is_none() {return document_text(runs,size,line_height,weight,ctx); }
+    if ctx.viewport.is_some() && !ctx.stream_final {return document_text(runs,size,line_height,weight,ctx); }
     let mut flat = if let Some(cache)=&ctx.viewport { crate::markdown_view::cached(cache,ctx.next_sub,||flatten_runs(runs,&ctx.theme,weight)).as_ref().clone() } else { flatten_runs(runs, &ctx.theme, weight) };
     ctx.text_seen += 1;
     if ctx.stream_final && ctx.text_seen == ctx.text_total { stream_prepare(&mut flat, ctx); }

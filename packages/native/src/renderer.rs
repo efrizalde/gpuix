@@ -4939,6 +4939,8 @@ pub(crate) struct GpuixView {
     /// What `onLayout` and `onScrollChange` last reported, for the elements that
     /// have the listener. Shared with the paint closures that compare against it.
     pub(crate) paint_reports: SharedPaintReports,
+    /// Persistent hover and drag state for interactive scrollbars, keyed by element ID.
+    pub(crate) scrollbars: HashMap<u64, Rc<RefCell<ScrollbarInteraction>>>,
 }
 
 #[derive(Default)]
@@ -5260,6 +5262,7 @@ impl GpuixView {
             clock: crate::automation::AutomationClock::new(),
             highlights: HashMap::new(),
             paint_reports: SharedPaintReports::default(),
+            scrollbars: HashMap::new(),
         }
     }
 
@@ -5452,7 +5455,7 @@ impl GpuixView {
             let height = self
                 .virtual_lists
                 .get(&list_id)
-                .and_then(|entry| entry.config.estimated_item_height)
+                .map(|entry| entry.sparse.height(index, entry.config.estimated_item_height.unwrap_or(1.0)))
                 .unwrap_or(1.0);
             return unmounted_virtual_row(height);
         }
@@ -5502,6 +5505,7 @@ impl GpuixView {
             inherited,
             highlights: &mut self.highlights,
             paint_reports: &self.paint_reports,
+            scrollbars: &mut self.scrollbars,
             highlight_events: &mut highlight_events,
             keyboard_focus,
             island_root: None,
@@ -5655,6 +5659,7 @@ pub(crate) struct BuildCtx<'a> {
     /// Persistent `highlight` caches, keyed by the declaring element.
     pub(crate) highlights: &'a mut HashMap<u64, HighlightCacheEntry>,
     pub(crate) paint_reports: &'a SharedPaintReports,
+    pub(crate) scrollbars: &'a mut HashMap<u64, Rc<RefCell<ScrollbarInteraction>>>,
     /// `onHighlight` payloads queued during the build.
     ///
     /// Never emitted inline: a handler that calls `setState` repaints, which
@@ -6491,6 +6496,8 @@ impl gpui::Render for GpuixView {
         // from scroll to non-scroll) is handled inside build_host_container().
         self.scroll_handles
             .retain(|id, _| tree.elements.contains_key(id));
+        self.scrollbars
+            .retain(|id, _| tree.elements.contains_key(id));
         self.virtual_lists
             .retain(|id, _| tree.elements.get(id).is_some_and(|element| element.element_type == "virtual-list"));
         self.islands.prune(&tree);
@@ -6558,6 +6565,7 @@ impl gpui::Render for GpuixView {
                     inherited: Inherited::root(&theme),
                     highlights: &mut self.highlights,
                     paint_reports: &self.paint_reports,
+                    scrollbars: &mut self.scrollbars,
                     highlight_events: &mut highlight_events,
                     keyboard_focus,
                     island_root: None,
@@ -6839,10 +6847,7 @@ fn build_virtual_list(
             let entry = entry.into_mut();
             if let Some(row_id) = focused_row.filter(|row_id| !entry.seen_rows.contains(row_id)) {
                 if let Some(index) = entry.logical_index_of(row_id) {
-                    entry.state.scroll_to(gpui::ListOffset {
-                        item_ix: index,
-                        offset_in_item: gpui::px(0.0),
-                    });
+                    reveal_row_in_list(&entry.state, index);
                 }
             }
             entry.state.clone()
@@ -6862,10 +6867,7 @@ fn build_virtual_list(
             if element.custom_props().contains_key("sparseVersion") { entry.sync_sparse(element, config, child_ids.clone(), entry.child_revisions.clone(), &focusable_rows, cx); }
             if let Some(row_id) = focused_row {
                 if let Some(index) = entry.logical_index_of(row_id) {
-                    entry.state.scroll_to(gpui::ListOffset {
-                        item_ix: index,
-                        offset_in_item: gpui::px(0.0),
-                    });
+                    reveal_row_in_list(&entry.state, index);
                 }
             }
             entry.state.clone()
@@ -6922,6 +6924,7 @@ fn build_virtual_list(
     let list = apply_accessibility(list, element.custom_props(), None);
     let list = if cache_layout { crate::automation::track_own_bounds(list, element.id) } else { list };
     let list = list.into_any_element();
+    let interaction = ctx.scrollbars.entry(element.id).or_default().clone();
     match element
         .style
         .as_deref()
@@ -6931,9 +6934,32 @@ fn build_virtual_list(
             list,
             state: scroll_state,
             thumbs,
+            interaction,
         }
         .into_any_element(),
         None => list,
+    }
+}
+
+fn reveal_row_in_list(state: &gpui::ListState, index: usize) {
+    let top = if index < state.logical_scroll_top().item_ix {
+        Some(0.0)
+    } else if let Some(item) = state.bounds_for_item(index) {
+        let view = state.viewport_bounds();
+        crate::focus_reveal::nearest_item_top(
+            f32::from(item.top()),
+            f32::from(item.bottom()),
+            f32::from(view.top()),
+            f32::from(view.bottom()),
+        )
+    } else {
+        Some(0.0)
+    };
+    if let Some(top) = top {
+        state.scroll_to(gpui::ListOffset {
+            item_ix: index,
+            offset_in_item: gpui::px(-top),
+        });
     }
 }
 
@@ -7396,7 +7422,8 @@ pub(crate) fn build_host_container(
             style.overflow_x.as_deref().or(style.overflow.as_deref()) == Some("scroll"),
             style.overflow_y.as_deref().or(style.overflow.as_deref()) == Some("scroll"),
         ) {
-            el = el.child(scrollbar_overlay(handle.clone(), thumbs));
+            let interaction = ctx.scrollbars.entry(element.id).or_default().clone();
+            el = el.child(scrollbar_overlay(handle.clone(), thumbs, interaction));
         }
     }
 
@@ -7405,8 +7432,266 @@ pub(crate) fn build_host_container(
 
 /// A classic scrollbar's default thickness.
 const SCROLLBAR_WIDTH: f32 = 6.0;
+/// Width/height of the invisible pointer hit target along the scrollbar edge.
+const SCROLLBAR_HIT_WIDTH: f32 = 12.0;
 /// The shortest a thumb gets, however long the content.
 const MIN_SCROLLBAR_THUMB: f32 = 20.0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScrollbarAxis {
+    Vertical,
+    Horizontal,
+}
+
+#[derive(Clone, Copy)]
+struct ActiveScrollbarDrag {
+    axis: ScrollbarAxis,
+    grab_offset: f32,
+    track_len: f32,
+    thumb_len: f32,
+    raw_max: f32,
+}
+
+#[derive(Default)]
+pub(crate) struct ScrollbarInteraction {
+    hovered: Option<ScrollbarAxis>,
+    active: Option<ActiveScrollbarDrag>,
+}
+
+#[derive(Clone)]
+enum ScrollbarTarget {
+    ScrollHandle(gpui::ScrollHandle),
+    ListState(gpui::ListState),
+}
+
+impl ScrollbarTarget {
+    fn extent(&self) -> (gpui::Point<gpui::Pixels>, gpui::Point<gpui::Pixels>, f32) {
+        match self {
+            Self::ScrollHandle(handle) => {
+                let max = handle.max_offset();
+                (max, handle.offset(), f32::from(max.y))
+            }
+            Self::ListState(state) => {
+                let (vis_max, vis_offset) = list_scroll_extent(state);
+                let raw_max_y = f32::from(state.max_offset_for_scrollbar().y);
+                (vis_max, vis_offset, raw_max_y)
+            }
+        }
+    }
+
+    fn begin_drag(&self) {
+        if let Self::ListState(state) = self {
+            state.scrollbar_drag_started();
+        }
+    }
+
+    fn end_drag(&self) {
+        if let Self::ListState(state) = self {
+            state.scrollbar_drag_ended();
+        }
+    }
+
+    fn set_scroll(&self, axis: ScrollbarAxis, target_pos: f32) {
+        match self {
+            Self::ScrollHandle(handle) => {
+                let mut offset = handle.offset();
+                match axis {
+                    ScrollbarAxis::Vertical => offset.y = gpui::px(-target_pos),
+                    ScrollbarAxis::Horizontal => offset.x = gpui::px(-target_pos),
+                }
+                handle.set_offset(offset);
+            }
+            Self::ListState(state) => {
+                if axis == ScrollbarAxis::Vertical {
+                    state.set_offset_from_scrollbar(gpui::point(gpui::px(0.0), gpui::px(-target_pos)));
+                }
+            }
+        }
+    }
+}
+
+struct ScrollbarHitboxes {
+    vertical: Option<gpui::Hitbox>,
+    horizontal: Option<gpui::Hitbox>,
+}
+
+fn insert_scrollbar_hitboxes(
+    bounds: gpui::Bounds<gpui::Pixels>,
+    max: gpui::Point<gpui::Pixels>,
+    thumbs: ThumbStyle,
+    window: &mut gpui::Window,
+) -> ScrollbarHitboxes {
+    let hit = SCROLLBAR_HIT_WIDTH.max(thumbs.thickness);
+    let vertical = (thumbs.vertical && max.y > gpui::px(1.0)).then(|| {
+        let track_bounds = gpui::Bounds::new(
+            gpui::point(bounds.origin.x + bounds.size.width - gpui::px(hit), bounds.origin.y),
+            gpui::size(gpui::px(hit), bounds.size.height),
+        );
+        window.insert_hitbox(track_bounds, gpui::HitboxBehavior::Normal)
+    });
+    let horizontal = (thumbs.horizontal && max.x > gpui::px(1.0)).then(|| {
+        let track_bounds = gpui::Bounds::new(
+            gpui::point(bounds.origin.x, bounds.origin.y + bounds.size.height - gpui::px(hit)),
+            gpui::size(bounds.size.width, gpui::px(hit)),
+        );
+        window.insert_hitbox(track_bounds, gpui::HitboxBehavior::Normal)
+    });
+    ScrollbarHitboxes { vertical, horizontal }
+}
+
+fn bright_thumb_color(base: gpui::Hsla, lit: bool) -> gpui::Hsla {
+    if !lit {
+        return base;
+    }
+    let mut color = base;
+    color.a = (color.a * 1.65).clamp(color.a + 0.14, 0.88);
+    color
+}
+
+fn paint_and_wire_scrollbars(
+    window: &mut gpui::Window,
+    origin: gpui::Point<gpui::Pixels>,
+    size: gpui::Size<gpui::Pixels>,
+    thumbs: ThumbStyle,
+    target: ScrollbarTarget,
+    interaction: Rc<RefCell<ScrollbarInteraction>>,
+    hitboxes: &ScrollbarHitboxes,
+) {
+    let (max, offset, raw_max_y) = target.extent();
+    let (hovered, active_axis) = {
+        let state = interaction.borrow();
+        (state.hovered, state.active.map(|a| a.axis))
+    };
+    paint_scrollbars(
+        window,
+        origin,
+        size,
+        max,
+        offset,
+        thumbs,
+        hovered == Some(ScrollbarAxis::Vertical) || active_axis == Some(ScrollbarAxis::Vertical),
+        hovered == Some(ScrollbarAxis::Horizontal) || active_axis == Some(ScrollbarAxis::Horizontal),
+    );
+
+    if hitboxes.vertical.is_none() && hitboxes.horizontal.is_none() && active_axis.is_none() {
+        return;
+    }
+
+    let (width, height) = (f32::from(size.width), f32::from(size.height));
+    let has_v = thumbs.vertical && max.y > gpui::px(1.0);
+    let has_h = thumbs.horizontal && max.x > gpui::px(1.0);
+    let v_track = if has_v && has_h { (height - thumbs.thickness).max(1.0) } else { height };
+    let h_track = if has_v && has_h { (width - thumbs.thickness).max(1.0) } else { width };
+    let v_thumb = has_v.then(|| scrollbar_thumb(v_track, f32::from(max.y), f32::from(offset.y))).flatten();
+    let h_thumb = has_h.then(|| scrollbar_thumb(h_track, f32::from(max.x), f32::from(offset.x))).flatten();
+    let raw_max_x = f32::from(max.x);
+    let current_view = window.current_view();
+
+    let down_hit_v = hitboxes.vertical.clone();
+    let down_hit_h = hitboxes.horizontal.clone();
+    let down_target = target.clone();
+    let down_interaction = interaction.clone();
+    window.on_mouse_event(move |event: &gpui::MouseDownEvent, phase, window, cx| {
+        if event.button != gpui::MouseButton::Left || !phase.capture() {
+            return;
+        }
+        let hit_axis = if down_hit_v.as_ref().is_some_and(|hb| hb.is_hovered(window)) {
+            Some(ScrollbarAxis::Vertical)
+        } else if down_hit_h.as_ref().is_some_and(|hb| hb.is_hovered(window)) {
+            Some(ScrollbarAxis::Horizontal)
+        } else {
+            None
+        };
+        let Some(axis) = hit_axis else {
+            return;
+        };
+        cx.stop_propagation();
+        let (track_len, thumb, raw_max, coord) = match axis {
+            ScrollbarAxis::Vertical => (
+                v_track,
+                v_thumb,
+                raw_max_y,
+                f32::from(event.position.y - origin.y),
+            ),
+            ScrollbarAxis::Horizontal => (
+                h_track,
+                h_thumb,
+                raw_max_x,
+                f32::from(event.position.x - origin.x),
+            ),
+        };
+        let Some((start, len)) = thumb else {
+            return;
+        };
+        down_target.begin_drag();
+        let grab_offset = if coord >= start && coord <= start + len {
+            coord - start
+        } else {
+            let travel = (track_len - len).max(1.0);
+            let next_start = (coord - len * 0.5).clamp(0.0, travel);
+            let ratio = next_start / travel;
+            down_target.set_scroll(axis, ratio * raw_max);
+            len * 0.5
+        };
+        down_interaction.borrow_mut().active = Some(ActiveScrollbarDrag {
+            axis,
+            grab_offset,
+            track_len,
+            thumb_len: len,
+            raw_max,
+        });
+        cx.notify(current_view);
+        window.refresh();
+    });
+
+    let move_hit_v = hitboxes.vertical.clone();
+    let move_hit_h = hitboxes.horizontal.clone();
+    let move_target = target.clone();
+    let move_interaction = interaction.clone();
+    window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, window, cx| {
+        if !phase.capture() {
+            return;
+        }
+        let active = move_interaction.borrow().active;
+        if let Some(drag) = active {
+            let coord = match drag.axis {
+                ScrollbarAxis::Vertical => f32::from(event.position.y - origin.y),
+                ScrollbarAxis::Horizontal => f32::from(event.position.x - origin.x),
+            };
+            let travel = (drag.track_len - drag.thumb_len).max(1.0);
+            let next_start = (coord - drag.grab_offset).clamp(0.0, travel);
+            let ratio = next_start / travel;
+            move_target.set_scroll(drag.axis, ratio * drag.raw_max);
+            cx.stop_propagation();
+            cx.notify(current_view);
+            window.refresh();
+            return;
+        }
+        let next_hover = if move_hit_v.as_ref().is_some_and(|hb| hb.is_hovered(window)) {
+            Some(ScrollbarAxis::Vertical)
+        } else if move_hit_h.as_ref().is_some_and(|hb| hb.is_hovered(window)) {
+            Some(ScrollbarAxis::Horizontal)
+        } else {
+            None
+        };
+        let mut state = move_interaction.borrow_mut();
+        if state.hovered != next_hover {
+            state.hovered = next_hover;
+            cx.notify(current_view);
+        }
+    });
+
+    window.on_mouse_event(move |event: &gpui::MouseUpEvent, _phase, window, cx| {
+        if event.button != gpui::MouseButton::Left {
+            return;
+        }
+        if interaction.borrow_mut().active.take().is_some() {
+            target.end_drag();
+            cx.notify(current_view);
+            window.refresh();
+        }
+    });
+}
 
 /// Where a thumb starts and how long it is along one axis, in the track's own
 /// coordinates. `track` is the viewport's extent, `max_scroll` how far the
@@ -7456,6 +7741,8 @@ fn paint_scrollbars(
     max: gpui::Point<gpui::Pixels>,
     offset: gpui::Point<gpui::Pixels>,
     thumbs: ThumbStyle,
+    lit_vertical: bool,
+    lit_horizontal: bool,
 ) {
     let ThumbStyle {
         color,
@@ -7475,7 +7762,7 @@ fn paint_scrollbars(
         across = along(vertical, height - thickness, max.y, offset.y);
         sideways = along(horizontal, width - thickness, max.x, offset.x);
     }
-    let paint = |window: &mut gpui::Window, x: f32, y: f32, w: f32, h: f32| {
+    let paint = |window: &mut gpui::Window, x: f32, y: f32, w: f32, h: f32, thumb_color: gpui::Hsla| {
         // Whole pixels, so a thumb is as crisp as a browser's.
         let rect = gpui::Bounds::new(
             gpui::point(
@@ -7487,40 +7774,50 @@ fn paint_scrollbars(
         window.paint_quad(gpui::quad(
             rect,
             gpui::px(thickness / 2.0),
-            color,
+            thumb_color,
             gpui::px(0.0),
             gpui::transparent_black(),
             gpui::BorderStyle::default(),
         ));
     };
     if let Some((start, length)) = across {
-        paint(window, width - thickness, start, thickness, length);
+        paint(window, width - thickness, start, thickness, length, bright_thumb_color(color, lit_vertical));
     }
     if let Some((start, length)) = sideways {
-        paint(window, start, height - thickness, length, thickness);
+        paint(window, start, height - thickness, length, thickness, bright_thumb_color(color, lit_horizontal));
     }
 }
 
 /// The thumbs of a scroll container, painted from its own scroll offset in the
 /// frame the content moves in, so a wheel tick costs nothing beyond that frame.
-///
-/// It is the container's last child, absolutely placed over its padding box.
-/// Children of a scroller are painted shifted by the scroll offset, so the
-/// viewport is this box moved back by it. It has no hitbox and takes no input.
-fn scrollbar_overlay(handle: gpui::ScrollHandle, thumbs: ThumbStyle) -> gpui::AnyElement {
+fn scrollbar_overlay(
+    handle: gpui::ScrollHandle,
+    thumbs: ThumbStyle,
+    interaction: Rc<RefCell<ScrollbarInteraction>>,
+) -> gpui::AnyElement {
     use gpui::prelude::*;
 
+    let hit_handle = handle.clone();
     gpui::canvas(
-        |_, _, _| (),
-        move |bounds, _, window, _| {
+        move |bounds, window, _| {
+            let offset = hit_handle.offset();
+            insert_scrollbar_hitboxes(
+                gpui::Bounds::new(bounds.origin - offset, bounds.size),
+                hit_handle.max_offset(),
+                thumbs,
+                window,
+            )
+        },
+        move |bounds, hitboxes, window, _| {
             let offset = handle.offset();
-            paint_scrollbars(
+            paint_and_wire_scrollbars(
                 window,
                 bounds.origin - offset,
                 bounds.size,
-                handle.max_offset(),
-                offset,
                 thumbs,
+                ScrollbarTarget::ScrollHandle(handle),
+                interaction,
+                &hitboxes,
             );
         },
     )
@@ -7550,17 +7847,12 @@ fn list_scroll_extent(
     }
 }
 
-/// A virtual list with its thumb painted over it.
-///
-/// A list element takes no children, and wrapping it in a box would change the
-/// layout its style asks for. This lays out, prepaints and paints as the list
-/// does (it answers with the list's own layout node), then draws the thumb in
-/// the list's bounds from what its `ListState` has measured: the same totals
-/// the list scrolls by, so the thumb and the scroll position cannot disagree.
+/// A virtual list with its interactive thumb painted over it.
 struct ListWithScrollbar {
     list: gpui::AnyElement,
     state: gpui::ListState,
     thumbs: ThumbStyle,
+    interaction: Rc<RefCell<ScrollbarInteraction>>,
 }
 
 impl gpui::IntoElement for ListWithScrollbar {
@@ -7573,7 +7865,7 @@ impl gpui::IntoElement for ListWithScrollbar {
 
 impl gpui::Element for ListWithScrollbar {
     type RequestLayoutState = ();
-    type PrepaintState = ();
+    type PrepaintState = ScrollbarHitboxes;
 
     fn id(&self) -> Option<gpui::ElementId> {
         None
@@ -7597,12 +7889,14 @@ impl gpui::Element for ListWithScrollbar {
         &mut self,
         _: Option<&gpui::GlobalElementId>,
         _: Option<&gpui::InspectorElementId>,
-        _: gpui::Bounds<gpui::Pixels>,
+        bounds: gpui::Bounds<gpui::Pixels>,
         _: &mut (),
         window: &mut gpui::Window,
         cx: &mut gpui::App,
-    ) {
+    ) -> ScrollbarHitboxes {
         self.list.prepaint(window, cx);
+        let (max, _) = list_scroll_extent(&self.state);
+        insert_scrollbar_hitboxes(bounds, max, self.thumbs, window)
     }
 
     fn paint(
@@ -7611,13 +7905,20 @@ impl gpui::Element for ListWithScrollbar {
         _: Option<&gpui::InspectorElementId>,
         bounds: gpui::Bounds<gpui::Pixels>,
         _: &mut (),
-        _: &mut (),
+        prepaint: &mut ScrollbarHitboxes,
         window: &mut gpui::Window,
         cx: &mut gpui::App,
     ) {
         self.list.paint(window, cx);
-        let (max, offset) = list_scroll_extent(&self.state);
-        paint_scrollbars(window, bounds.origin, bounds.size, max, offset, self.thumbs);
+        paint_and_wire_scrollbars(
+            window,
+            bounds.origin,
+            bounds.size,
+            self.thumbs,
+            ScrollbarTarget::ListState(self.state.clone()),
+            self.interaction.clone(),
+            prepaint,
+        );
     }
 }
 

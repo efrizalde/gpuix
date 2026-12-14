@@ -174,6 +174,7 @@ struct InlineInteraction {
     on_link: Option<Arc<dyn Fn(&str, Option<(f64, f64)>)>>,
     highlight: Option<Arc<crate::text::HighlightContext>>,
     caret: Option<Hsla>,
+    fades: Vec<(Range<usize>, f64, f32)>,
 }
 struct InlineFlow {
     data: Rc<InlineData>,
@@ -331,7 +332,7 @@ impl Element for InlineFlow {
             let icon_here: Vec<(usize, Arc<gpui::RenderImage>)> = data.icons.iter().filter(|(at, _)| *at == range.start).map(|(_, image)| (0, image.clone())).collect();
             let caret_here = if position.index + 1 == data.tokens.len() { interaction.caret } else { None };
             let size_here = data.size;
-            let fades_here: Vec<(Range<usize>, f64, f32)> = data.flat.fades.iter().filter_map(|(r, born, ms)| {
+            let fades_here: Vec<(Range<usize>, f64, f32)> = interaction.fades.iter().filter_map(|(r, born, ms)| {
                 let a = range.start.max(r.start);
                 let b = range.end.min(r.end);
                 (a < b).then(|| (a - range.start..b - range.start, *born, *ms))
@@ -492,6 +493,7 @@ fn inline_element(flat: &FlatText, size: f32, line: f32, align: Option<TableAlig
             on_link: ctx.on_link.clone(),
             highlight: ctx.highlight_set.clone(),
             caret: ctx.caret.take(),
+            fades: flat.fades.clone(),
     };
     let create=|| {
     let tokens = flow_tokens(&flat.text, &flat.code_ranges, &flat.icons.iter().map(|(at, _)| *at).collect::<Vec<_>>());
@@ -504,7 +506,7 @@ fn inline_element(flat: &FlatText, size: f32, line: f32, align: Option<TableAlig
                 links: flat.links.clone(),
                 code_ranges: flat.code_ranges.clone(),
                 icons: flat.icons.clone(),
-                fades: flat.fades.clone(),
+                fades: Vec::new(),
             },
             tokens,
             run_offsets: {let mut end=0;flat.runs.iter().map(|run|{end+=run.len;end}).collect()},

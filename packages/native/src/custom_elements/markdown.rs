@@ -35,6 +35,9 @@ impl CustomElementFactory for MarkdownFactory {
 pub struct MarkdownElement {
     source: String,
     theme: Theme,
+    theme_layout_json: Option<serde_json::Value>,
+    stream: Option<crate::markdown_style::StreamStyle>,
+    next_blink: Option<std::time::Instant>,
     /// Parsed tree for the current source. `Rc` so a frame clones a pointer
     /// rather than every block, string and inline run in the document.
     tree: Option<Rc<BlockTree>>,
@@ -46,6 +49,14 @@ pub struct MarkdownElement {
     end_block: Option<usize>,
     document_lease: Option<Arc<crate::markdown_document::Document>>,
     viewport: crate::markdown_view::Cache,
+}
+
+fn strip_stream_from_theme(value: &serde_json::Value) -> serde_json::Value {
+    let mut cloned = value.clone();
+    if let Some(md) = cloned.get_mut("markdown").and_then(|v| v.as_object_mut()) {
+        md.remove("stream");
+    }
+    cloned
 }
 
 impl MarkdownElement {
@@ -80,13 +91,40 @@ impl CustomElement for MarkdownElement {
 
         let theme = self.theme.clone();
         if let Some(id) = &self.document {
-            if self.document_lease.as_ref().map(|d| d.revision) != Some(self.revision) {
-                self.document_lease = crate::markdown_document::lookup(id, self.revision);
-                if let Some(doc)=&self.document_lease {crate::markdown::render::invalidate_document(&self.viewport,doc,self.start_block,self.end_block);}else{self.viewport.borrow_mut().clear();}
+            let lease_rev = self.document_lease.as_ref().map(|d| d.revision);
+            if lease_rev != Some(self.revision) {
+                if let Some(doc) = crate::markdown_document::lookup_or_latest(id, self.revision) {
+                    if lease_rev != Some(doc.revision) {
+                        self.document_lease = Some(doc.clone());
+                        crate::markdown::render::invalidate_document(&self.viewport, &doc, self.start_block, self.end_block);
+                    }
+                } else if self.document_lease.is_none() {
+                    self.viewport.borrow_mut().clear();
+                }
             }
-        } else { self.document_lease = None; }
+        } else {
+            self.document_lease = None;
+        }
         let document = self.document_lease.clone();
         let tree = if document.is_none() { Some(self.tree()) } else { None };
+        let active_stream = self.stream.clone().or_else(|| theme.markdown.stream.clone());
+        let should_blink = active_stream.as_ref().is_some_and(|s| s.caret && s.caret_blink && s.caret_visible)
+            && window.is_window_active();
+        if should_blink {
+            let now = std::time::Instant::now();
+            if self.next_blink.is_none_or(|t| now >= t) {
+                let ms = 500 - (crate::markdown::render::epoch_ms_u64() % 500);
+                let wait = std::time::Duration::from_millis(ms.max(16));
+                self.next_blink = Some(now + wait);
+                cx.spawn_in(window, async move |_, cx| {
+                    cx.background_executor().timer(wait).await;
+                    let _ = cx.update(|window, _| window.refresh());
+                })
+                .detach();
+            }
+        } else {
+            self.next_blink = None;
+        }
 
         // Link clicks are hit-tested per byte range inside the painted text, so
         // clicking prose emits nothing and clicking the second link emits the
@@ -117,6 +155,7 @@ impl CustomElement for MarkdownElement {
             on_link,
             ctx.highlight_set.clone(),
         );
+        md.stream = active_stream;
         let body = if let Some(document) = document {
             md.viewport = Some(self.viewport.clone());
             crate::markdown::render::render_document(document, &mut md, window,self.start_block,self.end_block)
@@ -141,17 +180,50 @@ impl CustomElement for MarkdownElement {
     fn set_prop(&mut self, key: &str, value: serde_json::Value) {
         match key {
             "source" => self.source = value.as_str().unwrap_or("").to_string(),
-            "document" => { self.document = value.as_str().map(str::to_owned); self.document_lease = None; },
-            "startBlock" => {self.start_block=value.as_u64().unwrap_or(0) as usize;self.viewport.borrow_mut().clear();},
-            "endBlock" => {self.end_block=value.as_u64().map(|n|n as usize);self.viewport.borrow_mut().clear();},
+            "document" => {
+                let next = value.as_str().map(str::to_owned);
+                if self.document != next {
+                    self.document = next;
+                    self.document_lease = None;
+                    self.viewport.borrow_mut().clear();
+                }
+            }
+            "startBlock" => {
+                let next = value.as_u64().unwrap_or(0) as usize;
+                if self.start_block != next {
+                    self.start_block = next;
+                    self.viewport.borrow_mut().clear();
+                }
+            }
+            "endBlock" => {
+                let next = value.as_u64().map(|n| n as usize);
+                if self.end_block != next {
+                    self.end_block = next;
+                    self.viewport.borrow_mut().clear();
+                }
+            }
             "revision" => self.revision = value.as_u64().unwrap_or(0) as u32,
-            "theme" => { self.theme = Theme::from_prop(Some(&value)); self.viewport.borrow_mut().clear(); },
+            "stream" => {
+                self.stream = if value.is_null() {
+                    None
+                } else {
+                    serde_json::from_value(value).ok()
+                };
+            }
+            "theme" => {
+                self.theme = Theme::from_prop(Some(&value));
+                let layout = strip_stream_from_theme(&value);
+                if self.theme_layout_json.as_ref() != Some(&layout) {
+                    self.theme_layout_json = Some(layout);
+                    self.viewport.borrow_mut().clear();
+                }
+            }
             _ => {}
         }
     }
 
     fn supported_props(&self) -> &'static [&'static str] {
-        &["source", "theme", "document", "revision", "startBlock", "endBlock"]
+        &["source", "theme", "stream", "document", "revision", "startBlock", "endBlock"]
     }
 
     fn supported_events(&self) -> &'static [&'static str] {
@@ -161,6 +233,7 @@ impl CustomElement for MarkdownElement {
     fn destroy(&mut self) {
         self.tree = None;
         self.document_lease = None;
+        self.next_blink = None;
         self.viewport.borrow_mut().clear();
     }
 }

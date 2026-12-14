@@ -27,7 +27,7 @@ pub(crate) struct Registry {
 struct Slot {
     revision: u32,
     bytes: usize,
-
+    previous: Option<Arc<Document>>,
     ready: Option<Arc<Document>>,
 }
 pub(crate) type Shared = Arc<Mutex<Registry>>;
@@ -35,9 +35,23 @@ thread_local! { static CURRENT: RefCell<Option<std::sync::Weak<Mutex<Registry>>>
 pub(crate) fn activate(registry: &Shared) {
     CURRENT.with(|r| *r.borrow_mut() = Some(Arc::downgrade(registry)));
 }
+#[allow(dead_code)]
 pub(crate) fn lookup(id: &str, revision: u32) -> Option<Arc<Document>> {
     CURRENT
         .with(|r| r.borrow().as_ref()?.upgrade()?.lock().ok()?.entries.get(id)?.ready.as_ref().filter(|d| d.revision == revision).cloned())
+}
+pub(crate) fn lookup_or_latest(id: &str, revision: u32) -> Option<Arc<Document>> {
+    CURRENT.with(|r| {
+        let shared = r.borrow().as_ref()?.upgrade()?;
+        let state = shared.lock().ok()?;
+        let slot = state.entries.get(id)?;
+        slot.ready
+            .as_ref()
+            .filter(|d| d.revision >= revision)
+            .or_else(|| slot.previous.as_ref().filter(|d| d.revision == revision))
+            .or_else(|| slot.ready.as_ref())
+            .cloned()
+    })
 }
 #[derive(Clone)]
 pub(crate) struct Layout {
@@ -131,8 +145,11 @@ impl Registry {
         state.bytes = state.bytes - old_bytes + source.len();
         state.pending += 1;
         // Existing mounted ranges own their old Arc until their revision changes.
-        let ready = state.entries.get(&id).and_then(|slot| slot.ready.clone());
-        state.entries.insert(id.clone(), Slot { revision, bytes: source.len(), ready: ready.clone() });
+        let (previous, ready) = state
+            .entries
+            .get(&id)
+            .map_or((None, None), |slot| (slot.previous.clone(), slot.ready.clone()));
+        state.entries.insert(id.clone(), Slot { revision, bytes: source.len(), previous, ready: ready.clone() });
         drop(state);
         Ok(ParseTask { registry, id, revision, source: Some(source), previous: ready })
     }
@@ -188,6 +205,7 @@ impl Task for ParseTask {
         }).collect::<Vec<_>>();
         let stable_prefix_blocks = document.stable_prefix as u32;
         let parsed_bytes = document.parsed_bytes as u32;
+        slot.previous = slot.ready.take();
         slot.ready = Some(document);
         Ok(Handle {
             id: self.id.clone(),

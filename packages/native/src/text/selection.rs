@@ -62,6 +62,8 @@ pub struct SelectionState {
     anchor_key: String,
     /// Byte offset of the anchor within its element.
     anchor_ix: usize,
+    /// Window position where the press landed, for a 4 px drag threshold.
+    anchor_pos: Option<(f32, f32)>,
     dragging: bool,
     /// Direction established while the anchor is still painted.
     forward: Option<bool>,
@@ -69,21 +71,40 @@ pub struct SelectionState {
     spans: Vec<Span>,
     active: bool,
     /// Mouse-down hit that has not become a drag yet. A tap must not select
-    /// or blur; iOS treats that tap as scroll or focus. Promoted on the first
-    /// dragging move, or replaced by `begin_with_span` for double-click.
+    /// or blur; iOS treats that tap as scroll or focus. Promoted once the pointer
+    /// crosses the drag threshold, or replaced by `begin_with_span` for double-click.
     pending: bool,
 }
 
 impl SelectionState {
-    /// Remember a press without selecting. The next dragging move promotes it.
+    /// Remember a press without selecting. The first drag beyond threshold promotes it.
     pub fn arm(&mut self, key: &str, ix: usize) {
+        self.arm_at(key, ix, None);
+    }
+
+    pub fn arm_at(&mut self, key: &str, ix: usize, pos: Option<(f32, f32)>) {
         self.anchor_key = key.to_string();
         self.anchor_ix = ix;
+        self.anchor_pos = pos;
         self.dragging = false;
         self.forward = None;
         self.active = false;
         self.pending = true;
         self.spans.clear();
+    }
+
+    /// True once a pending press has moved at least 4 px (avoids micro-jitter cancelling clicks).
+    pub fn should_promote(&self, pos: (f32, f32)) -> bool {
+        if !self.pending {
+            return false;
+        }
+        match self.anchor_pos {
+            Some((ax, ay)) => {
+                let (dx, dy) = (pos.0 - ax, pos.1 - ay);
+                dx * dx + dy * dy >= 16.0
+            }
+            None => true,
+        }
     }
 
     /// Turn a pending press into a live drag. True when this call started it.
@@ -111,6 +132,7 @@ impl SelectionState {
     pub fn begin_with_span(&mut self, key: &str, text: &str, range: Range<usize>) {
         self.anchor_key = key.to_string();
         self.anchor_ix = range.start;
+        self.anchor_pos = None;
         self.dragging = true;
         self.forward = None;
         self.active = true;
@@ -627,6 +649,14 @@ mod tests {
 
     /// `<code>` and `<diff>` register their runs without a group, so every
     /// line stays a line even though one element painted them all.
+    #[test]
+    fn micro_jitter_within_4px_does_not_promote_pending() {
+        let mut sel = SelectionState::default();
+        sel.arm_at("p1", 3, Some((100.0, 200.0)));
+        assert!(!sel.should_promote((102.0, 201.5)));
+        assert!(sel.should_promote((104.5, 200.0)));
+    }
+
     #[test]
     fn ungrouped_runs_always_separate() {
         let elements = vec![

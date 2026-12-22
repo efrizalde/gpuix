@@ -39,6 +39,7 @@ mod markdown_document;
 mod markdown_model;
 mod markdown_view;
 mod layout_observer;
+mod web_follow;
 mod window_drag;
 mod window_chrome;
 mod ui_zoom;

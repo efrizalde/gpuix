@@ -1,5 +1,5 @@
 //! Post-paint observations. No animation frame request or polling loop.
-use crate::{automation, retained_tree::RetainedTree};
+use crate::{automation, retained_tree::RetainedTree, web_follow::Follower};
 use gpui::{IntoElement, Styled};
 use napi::{
     threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode},
@@ -16,6 +16,8 @@ struct Entry {
     target: Value,
     callback: ThreadsafeFunction<Value>,
     last: Option<Value>,
+    /// Set by `addLayoutFollower`: the page moves here, and `callback` hears only of size and visibility.
+    follower: Option<Follower>,
 }
 pub(crate) type Shared = Rc<RefCell<Observers>>;
 /// Tokens are handed out by the caller's thread, so off macOS `addLayoutObserver`
@@ -35,12 +37,17 @@ impl Observers {
         token: u32,
         target: Value,
         callback: ThreadsafeFunction<Value>,
+        follow: Option<(u32, String)>,
         tree: &RetainedTree,
     ) -> std::result::Result<(), (Error, ThreadsafeFunction<Value>)> {
         if let Err(error) = self.check(&target, tree) {
             return Err((error, callback));
         }
-        self.entries.insert(token, Entry { target, callback, last: None });
+        let follower = match follow.map(|(key, library)| Follower::open(key, &library)).transpose() {
+            Ok(follower) => follower,
+            Err(reason) => return Err((Error::from_reason(reason), callback)),
+        };
+        self.entries.insert(token, Entry { target, callback, last: None, follower });
         Ok(())
     }
     fn check(&self, target: &Value, tree: &RetainedTree) -> Result<()> {
@@ -86,6 +93,18 @@ pub(crate) fn notify(observers:&Shared,tree:&std::sync::Arc<std::sync::Mutex<Ret
       let first = matches.next()?.id; if matches.next().is_some() { None } else { Some(first) }
      });
      let bounds = id.filter(|id| tree.elements.contains_key(id)).and_then(automation::get_bounds);
+     if let Some(follower) = &mut entry.follower {
+      let page = bounds.as_ref().map_or([0.; 4], |b| [b.x, b.y, b.width, b.height]);
+      let clip = bounds.as_ref().and_then(|b| b.clip);
+      let clips = bounds.as_ref().and_then(|b| b.rounded_clips.as_deref());
+      follower.moved(page, clip, f64::from(scale), clips.map_or(&[][..], Vec::as_slice));
+      let key = json!([id, page[2], page[3], clip.is_some()]);
+      if entry.last.as_ref() == Some(&key) { continue; }
+      entry.last = Some(key);
+      let value = json!({"elementId":id,"rect":bounds.clone().map(rect),"roundedClips":clips,"clippedRect":clip.map(|b| json!({"x":b[0],"y":b[1],"width":b[2],"height":b[3]})),"frame":frame});
+      entry.callback.call(Ok(value), ThreadsafeFunctionCallMode::NonBlocking);
+      continue;
+     }
      let scroll_top = id.and_then(|id| scrolls.get(&id)).map(|list| { let top = list.logical_scroll_top(); (top.item_ix, f32::from(top.offset_in_item)) });
      json!({"elementId":id,"scrollTop":scroll_top,"rect":bounds.clone().map(rect),"roundedClips":bounds.as_ref().and_then(|b| b.rounded_clips.as_deref()),"clippedRect":bounds.and_then(|b| b.clip).map(|b| json!({"x":b[0],"y":b[1],"width":b[2],"height":b[3]}))})
     };
@@ -97,6 +116,10 @@ pub(crate) fn notify(observers:&Shared,tree:&std::sync::Arc<std::sync::Mutex<Ret
 pub(crate) fn after_paint(observers: Shared, tree: std::sync::Arc<std::sync::Mutex<RetainedTree>>,scrolls:HashMap<u64,gpui::ListState>) -> impl IntoElement {
     gpui::canvas(|_,_,_| (), move |_,_,window,cx| {
   if observers.borrow().entries.is_empty() { return; }
+  // A page on screen: this window's frames join the page's compositor, so both appear together.
+  if let Some(root) = observers.borrow().entries.values().filter_map(|e| e.follower.as_ref()).find(|f| f.visible()).and_then(|f| f.root(window)) {
+   if window.set_composition_root(root) { window.request_animation_frame(); }
+  }
   let observers = observers.clone(); let tree = tree.clone(); let scrolls = scrolls.clone();
   let size = window.viewport_size(); let scale = window.scale_factor();
   // Deferred app work runs after all ordinary/deferred paint and cached replay.

@@ -2648,6 +2648,16 @@ impl GpuixRenderer {
 
     #[napi]
     pub fn add_layout_observer(&self, target: serde_json::Value, callback: ThreadsafeFunction<serde_json::Value>) -> Result<u32> {
+        self.observe_layout(target, callback, None)
+    }
+    /// `addLayoutObserver` for an element under a web page that floats over the window: the page is moved with the
+    /// element in the frame that paints it (`web_follow.rs`), and `callback` runs only when the element's size or
+    /// whether it is visible changed. `key` names the element to `library`, the companion that owns the page.
+    #[napi]
+    pub fn add_layout_follower(&self, target: f64, key: u32, library: String, callback: ThreadsafeFunction<serde_json::Value>) -> Result<u32> {
+        self.observe_layout(serde_json::json!(target as u64), callback, Some((key, library)))
+    }
+    fn observe_layout(&self, target: serde_json::Value, callback: ThreadsafeFunction<serde_json::Value>, follow: Option<(u32, String)>) -> Result<u32> {
         let token = crate::layout_observer::next_token()?;
         // On macOS this runs now and a refused target throws. Off macOS it is queued, not
         // waited for (each mounted transcript row adds one while scrolling): a refused
@@ -2655,14 +2665,14 @@ impl GpuixRenderer {
         // runs after it.
         #[cfg(target_os = "macos")]
         return update_window(move |view, _, cx| {
-            view.layout_observers.borrow_mut().add(token, target, callback, &view.tree.lock().unwrap()).map_err(|(error, _)| error)?;
+            view.layout_observers.borrow_mut().add(token, target, callback, follow, &view.tree.lock().unwrap()).map_err(|(error, _)| error)?;
             cx.notify();
             Ok(token)
         })?;
         #[cfg(not(target_os = "macos"))]
         {
             update_window_detached(move |view, _, cx| {
-                let added = view.layout_observers.borrow_mut().add(token, target, callback, &view.tree.lock().unwrap());
+                let added = view.layout_observers.borrow_mut().add(token, target, callback, follow, &view.tree.lock().unwrap());
                 match added {
                     Ok(()) => cx.notify(),
                     Err((error, callback)) => {

@@ -227,6 +227,8 @@ pub(crate) fn island_element(
     let selection = entry.selection_snapshot.clone();
     let cursor = Rc::new(Cell::new(Default::default()));
     let before = cursor.clone();
+    let reused = Rc::new(Cell::new(false));
+    let replayed = reused.clone();
     // The view fills its box through flexbox, not `size_full()`: a percentage of
     // a stretched or flex-grown parent does not resolve in Taffy, and the island
     // would collapse to nothing.
@@ -245,7 +247,9 @@ pub(crate) fn island_element(
         .child(gpui::canvas(|_, _, _| (), move |_, _, _, _| before.set(selection_cursor())).absolute().size_0())
         .child(cached)
         .child(gpui::canvas(|_, _, _| (), move |_, _, _, _| {
-            if painted.replace(false) {
+            let fresh = painted.replace(false);
+            replayed.set(!fresh);
+            if fresh {
                 *selection.borrow_mut() = selection_snapshot(cursor.get());
             } else {
                 replay_selection(&selection.borrow());
@@ -255,11 +259,13 @@ pub(crate) fn island_element(
             gpui::canvas(
                 |_, _, _| (),
                 move |_, _, _, _| {
+                    // An island that painted recorded what is on screen. A gap there is an
+                    // element that left it (a row scrolled past in one frame): filling it
+                    // would report the old box, and snapshot it again, until it returns.
+                    if !reused.get() {
+                        return;
+                    }
                     for (id, bounds) in replay.borrow().iter() {
-                        // A changed island already painted fresh ordinary bounds.
-                        // Its deferred snapshot runs later, so replay must only
-                        // fill gaps; overwriting here freezes the old coordinates
-                        // into that next snapshot after layout/translation changes.
                         if get_bounds(*id).is_none() {
                             insert_bounds(*id, bounds.clone());
                         }

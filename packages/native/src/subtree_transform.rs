@@ -328,7 +328,9 @@ impl Track {
     fn value(&self, now: Instant) -> SubtreeTransformValue {
         let p = self.progress(now);
         let mut out = self.to;
-        for f in 0..FIELDS {
+        // At rest the value is the target: solving every property's curve again would only find it.
+        let rest = self.from == self.to && self.stops.is_empty() || p >= 1.0 && self.stops.last().is_none_or(|k| k.offset < 1.0);
+        for f in 0..if rest { 0 } else { FIELDS } {
             // The stops that set this property, with the start and the target at the ends.
             let mut points = vec![(0.0, field(&self.from, f))];
             points.extend(self.stops.iter().filter_map(|k| k.value.get(f).map(|v| (k.offset, v))));
@@ -369,6 +371,10 @@ pub(crate) fn forget(id: u64) {
     });
 }
 pub(crate) fn sync(tree: &RetainedTree, now: Instant) {
+    // Nothing in the tree changed since the last pass, as on a scroll frame: every source is the one already parsed.
+    if tree.transforms_synced.replace(tree.koko_motion_revision()) == tree.koko_motion_revision() {
+        return;
+    }
     TRACKS.with(|tracks| {
         let mut tracks = tracks.borrow_mut();
         tracks.retain(|id, _| tree.elements.get(id).is_some_and(|e| e.custom_props().contains_key("paintTransform")));
@@ -626,4 +632,48 @@ pub(crate) fn invalidate(view: &mut GpuixView, window: &mut Window, cx: &mut gpu
     }
     drop(tree);
     tick(view, window, cx) && !others
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::time::Duration;
+
+    fn track(value: serde_json::Value, now: Instant) -> Track {
+        Track::new(parse(&value).expect("valid paintTransform"), now)
+    }
+
+    #[test]
+    fn a_track_at_rest_presents_its_target() {
+        let now = Instant::now();
+        let source = json!({ "initial": { "opacity": 0.0, "scaleX": 0.25 }, "animate": { "opacity": 1.0, "scaleX": 0.68 }, "transition": { "duration": 0.2 } });
+        let track = track(source, now);
+        assert!(track.value(now + Duration::from_millis(50)).scale_x < 0.68);
+        let settled = track.value(now + Duration::from_millis(200));
+        assert_eq!((settled.opacity, settled.scale_x), (1.0, 0.68));
+        // A stop on the very end still decides the last value, as before.
+        let stop = json!({ "initial": { "rotate": 0.0 }, "animate": { "rotate": 1.0 }, "keyframes": [{ "offset": 1.0, "rotate": 4.0 }], "transition": { "duration": 0.2 } });
+        let track = self::track(stop, now);
+        assert!((track.value(now + Duration::from_millis(200)).rotate - 4.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn a_transform_changed_after_an_unchanged_frame_is_read_again() {
+        let now = Instant::now();
+        let mut tree = RetainedTree::new();
+        tree.create_element(9_001, "div".into());
+        let value = |opacity: f64| json!({ "initial": false, "animate": { "opacity": opacity }, "transition": { "duration": 0 } });
+        let target = || TRACKS.with(|tracks| tracks.borrow()[&9_001].to.opacity);
+        tree.set_custom_prop(9_001, "paintTransform".into(), value(1.0));
+        sync(&tree, now);
+        sync(&tree, now);
+        assert_eq!(target(), 1.0);
+        tree.set_custom_prop(9_001, "paintTransform".into(), value(0.25));
+        sync(&tree, now);
+        assert_eq!(target(), 0.25);
+        tree.set_custom_prop(9_001, "paintTransform".into(), serde_json::Value::Null);
+        sync(&tree, now);
+        assert!(TRACKS.with(|tracks| !tracks.borrow().contains_key(&9_001)));
+    }
 }

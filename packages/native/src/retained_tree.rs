@@ -266,6 +266,9 @@ pub struct RetainedTree {
     pub(crate) paint_updates: HashSet<u64>,
     pub(crate) subtree_translation_updates: HashSet<u64>,
     pub(crate) subtree_transform_updates: HashSet<u64>,
+    /// The revision whose `paintTransform` and `paintTranslate` sources were last read.
+    pub(crate) transforms_synced: std::cell::Cell<u64>,
+    pub(crate) translations_synced: std::cell::Cell<u64>,
     pub(crate) full_redraw: bool,
     pub(crate) paint_replay_enabled: bool,
     /// Something a frame would draw changed since the last `take_dirty`. A batch
@@ -290,6 +293,8 @@ impl RetainedTree {
             paint_updates: HashSet::new(),
             subtree_translation_updates: HashSet::new(),
             subtree_transform_updates: HashSet::new(),
+            transforms_synced: std::cell::Cell::new(0),
+            translations_synced: std::cell::Cell::new(0),
             full_redraw: true,
             paint_replay_enabled: false,
             dirty: false,
@@ -594,8 +599,8 @@ impl RetainedTree {
                 self.motion_ids.remove(&id);
             }
         }
-        if is_transform && had_transform {self.subtree_transform_updates.insert(id); self.dirty = true;}
-        else if is_translation && had_translation && self.elements.get(&id).is_some_and(|e|e.custom_props().contains_key("paintTranslate")) {self.subtree_translation_updates.insert(id); self.dirty = true;}
+        if is_transform && had_transform {self.subtree_transform_updates.insert(id); self.take_revision();}
+        else if is_translation && had_translation && self.elements.get(&id).is_some_and(|e|e.custom_props().contains_key("paintTranslate")) {self.subtree_translation_updates.insert(id); self.take_revision();}
         else {
             // Installing a scope on an already-cached subtree needs one fresh
             // paint so every descendant records its new scope and raw masks.

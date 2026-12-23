@@ -5525,7 +5525,11 @@ impl GpuixView {
         let child = build_element(expected_child_id, &mut build_ctx, window, cx);
         emit_highlight_events(&callback, &highlight_events);
         emit_motion_settled(&callback, &tree, &motion_settled);
-        if motion_active {
+        // Only a motion inside this row needs the list again: any motion anywhere used to render every row of every list
+        // on every frame, the sidebar's too while the chat scrolled.
+        if motion_active && self.motion_states.iter().any(|(id, state)| {
+            state.is_active(now) && (*id == expected_child_id || virtual_row_ancestor(&tree, list_id, *id) == Some(expected_child_id))
+        }) {
             window.request_animation_frame();
         }
         let Some(focus_handle) = row_focus_handle else {
@@ -7651,7 +7655,6 @@ fn paint_and_wire_scrollbars(
             raw_max,
         });
         cx.notify(current_view);
-        window.refresh();
     });
 
     let move_hit_v = hitboxes.vertical.clone();
@@ -7674,7 +7677,6 @@ fn paint_and_wire_scrollbars(
             move_target.set_scroll(drag.axis, ratio * drag.raw_max);
             cx.stop_propagation();
             cx.notify(current_view);
-            window.refresh();
             return;
         }
         let next_hover = if move_hit_v.as_ref().is_some_and(|hb| hb.is_hovered(window)) {
@@ -7698,7 +7700,6 @@ fn paint_and_wire_scrollbars(
         if interaction.borrow_mut().active.take().is_some() {
             target.end_drag();
             cx.notify(current_view);
-            window.refresh();
         }
     });
 }

@@ -26,6 +26,10 @@ pub(crate) fn valid(value: &serde_json::Value) -> bool {
 }
 pub(crate) fn sync(tree: &RetainedTree, now: web_time::Instant) {
     TIME.with(|time| time.set(Some(now)));
+    // Nothing in the tree changed since the last pass, as on a scroll frame.
+    if tree.translations_synced.replace(tree.koko_motion_revision()) == tree.koko_motion_revision() {
+        return;
+    }
     STATES.with(|states| {
         let mut states = states.borrow_mut();
         states.retain(|id, _| tree.elements.get(id).is_some_and(|e| e.custom_props().contains_key("paintTranslate")));

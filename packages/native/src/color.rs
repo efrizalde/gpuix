@@ -1,6 +1,41 @@
+use std::cell::RefCell;
+
+use rustc_hash::FxHashMap;
+
+/// Distinct strings kept per thread. A theme uses a few hundred; an animated
+/// colour makes a new one every frame, so the memo starts over when full.
+const MEMO_LIMIT: usize = 1024;
+
+thread_local! {
+    static PARSED: RefCell<FxHashMap<Box<str>, Option<gpui::Rgba>>> = RefCell::default();
+}
+
 /// Parse any color accepted by csscolorparser 0.8.3 into GPUI's sRGB paint type.
 /// Out-of-gamut channels are hard-clipped because GPUI paints sRGB Rgba/Hsla.
+///
+/// Koko: styles keep colours as strings and every element build reads them
+/// again, on every scroll frame. Parsing depends on the string alone, so a
+/// remembered result cannot go stale.
 pub(crate) fn parse_color_rgba(value: &str) -> Option<gpui::Rgba> {
+    // Bound retained bytes as well as entry count, even for malformed input.
+    if value.len() > 128 {
+        return parse_uncached(value);
+    }
+    PARSED.with(|memo| {
+        if let Some(color) = memo.borrow().get(value) {
+            return *color;
+        }
+        let color = parse_uncached(value);
+        let mut memo = memo.borrow_mut();
+        if memo.len() >= MEMO_LIMIT {
+            memo.clear();
+        }
+        memo.insert(value.into(), color);
+        color
+    })
+}
+
+fn parse_uncached(value: &str) -> Option<gpui::Rgba> {
     let parsed = csscolorparser::parse(value).ok()?.clamp();
     Some(gpui::Rgba {
         r: parsed.r,
@@ -133,6 +168,20 @@ mod tests {
         let color = parse_color_rgba("oklch(90% 0.4 40)").expect("valid OKLCH");
         for channel in [color.r, color.g, color.b, color.a] {
             assert!((0.0..=1.0).contains(&channel));
+        }
+    }
+
+    #[test]
+    fn remembered_colors_match_a_fresh_parse_and_stay_bounded() {
+        for input in ["rgba(10, 20, 30, 0.5)", "#abcdef", "not a color"] {
+            let fresh = parse_uncached(input);
+            assert_eq!(parse_color_rgba(input), fresh, "{input}");
+            assert_eq!(parse_color_rgba(input), fresh, "{input} again");
+        }
+        for index in 0..MEMO_LIMIT * 2 {
+            let input = format!("#{index:06x}");
+            assert_eq!(parse_color_rgba(&input), parse_uncached(&input), "{input}");
+            assert!(PARSED.with(|memo| memo.borrow().len()) <= MEMO_LIMIT);
         }
     }
 

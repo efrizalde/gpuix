@@ -23,6 +23,7 @@ mod rich_doc;
 mod rich_editor;
 mod koko_icon;
 mod scroll_layout;
+mod work_clip;
 mod clipboard;
 mod frame_clock;
 mod focus_reveal;

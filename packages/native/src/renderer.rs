@@ -7419,10 +7419,14 @@ pub(crate) fn build_host_container(
         el = el.child(text_content(element, content, ctx));
     }
 
+    let clip_page = element.custom_props().get("clipWorkPage").and_then(|v| v.as_bool()) == Some(true)
+        && crate::work_clip::can_clip(ctx, window, cx);
     // Children
     for &child_id in &element.children {
         let child = build_element(child_id, ctx, window, cx);
-        el = if overflow_x_only {
+        el = if clip_page {
+            el.child(crate::work_clip::wrap(child, child_id, ctx, window))
+        } else if overflow_x_only {
             el.child(gpui::div().flex_none().child(child))
         } else {
             el.child(child)
